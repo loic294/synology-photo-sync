@@ -22,6 +22,7 @@ case "${1:-}" in
         [ "$TWINSYNC_PORT" -ge 1024 ] && [ "$TWINSYNC_PORT" -le 65535 ] || exit 1
         export TWINSYNC_DATA TWINSYNC_PORT
         export TWINSYNC_UI_SOCKET="${SYNOPKG_PKGVAR:-/var/packages/TwinSync/var}/ui.sock"
+        export TWINSYNC_AUTH_HELPER="${SYNOPKG_PKGDEST}/bin/check-admin"
         rm -f login-*
         "$bin" </dev/null >service.log 2>&1 &
         echo "$!" >service.pid

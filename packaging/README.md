@@ -99,35 +99,36 @@ the package on the NAS.
    Never send pairing or login tokens in issue reports.
 
 The [DSM desktop app](https://help.synology.com/developer-guide/synology_package/package_tgz/launch_app.html)
-uses DSM's Vue `v-app-window` and loads `ui/launch.cgi` inside it. Alternatively choose
-**Open in browser** in the window or visit `/webman/3rdparty/TwinSync/launch.cgi`
-on the signed-in DSM origin. The CGI runs Synology's
+and **Open in browser** both load `/twinsync/` directly on the signed-in DSM
+origin from build 0.1.0-4. The old launcher URL redirects there. The UI requests
+the current DSM anti-forgery token from `SYNO.API.Auth` and sends it to the
+local sign-in endpoint. The package's `bin/check-admin` runs Synology's
 [authenticate.cgi](https://help.synology.com/developer-guide/integrate_dsm/web_authentication.html)
 with the DSM request environment and compares the user's numeric groups to the local
 `administrators` GID. The menu visibility setting alone is not authorization.
-The CGI must have access to package-private state; if DSM runs it under another
-identity or cannot authenticate, **do not** relax the directory mode or add a
-password bypass. Check the DSM integration first.
+No third-party CGI has to write a ticket in the package's private directory.
+If authentication fails, do not relax permissions or run the package as root.
 
 Service contract: cwd and `TWINSYNC_DATA` are the absolute path to
 `/var/packages/TwinSync/var/data` (0700, on the package's persistent volume).
-`TWINSYNC_PORT` defaults to 8743 for peer connections. The CGI creates a private
-single-use login ticket valid for 60 seconds, then redirects to `/twinsync/`
-on the same origin. Reopen TwinSync from DSM after a reload or session expiry.
+`TWINSYNC_PORT` defaults to 8743 for peer connections. Reloading the UI requests
+a new administrator check. The app session stays in page memory.
 
 ### Reverse proxies (build 0.1.0-3 and later)
 
 The package registers `/twinsync/` through DSM's
 [web-config worker](https://help.synology.com/developer-guide/resource_acquisition/web_config.html).
 DSM nginx forwards only browser routes to the package's `var/ui.sock` Unix
-socket. It strips DSM cookies. The service allows only same-origin framing.
+socket. It strips DSM cookies except on the exact `/twinsync/api/dsm-login`
+route, which is unavailable on the peer listener. The service allows only same-origin framing.
 If the external proxy already forwards the whole host to DSM with WebSocket
 support, no new public port is needed. Otherwise forward `/twinsync/` unchanged
 to **DSM**, including WebSocket upgrades for `/twinsync/api/ws`. Preserve the
-usual `/webman/` routes. Do not proxy the peer port as the UI.
+usual `/webman/` and `/webapi/` routes. Do not proxy the peer port as the UI.
 
-If the launcher returns 403, confirm the DSM administrator login and CGI
-permissions. For 404 on `/twinsync/`, check DSM nginx registration and the
+For a sign-in error, log into DSM on the same hostname. `DSM-11` means the
+DSM session validator failed, `DSM-12` means local group verification failed,
+and `DSM-13` means the account is not an administrator. For 404 on `/twinsync/`, check DSM nginx registration and the
 external proxy path. For 502, check package status, `service.log`, socket
 access and the private `logs/` directory.
 
@@ -156,8 +157,8 @@ On **each** named NAS and target DSM build, with authorization:
 
 - Check catalog selection, install, non-root UID, executable ABI, firewall entry,
   service start/stop/reboot and package-private permissions. Check that the DSM
-  CGI receives the authenticated administrator identity, rejects ordinary
-  users and direct anonymous requests, and that expired/replayed tokens fail.
+  sign-in accepts administrators, rejects ordinary users and anonymous requests,
+  and rejects expired DSM sessions when the page reloads.
 - Check UI availability and certificates, ACL allow/deny, creation timestamps,
   live watches and recovery after watcher loss, safe file replacement, trash
   placement and restoration on disposable shares. Verify originals survive failures.

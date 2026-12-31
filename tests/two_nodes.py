@@ -31,6 +31,13 @@ class Node:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
         self.address = f"https://127.0.0.1:{self.port}"
+        helper = self.data / "test-admin"
+        helper.write_text("""#!/bin/sh
+test "$HTTP_COOKIE" = "id=test-session" || exit 10
+test "$HTTP_X_SYNO_TOKEN" = "test-csrf" || exit 11
+test "$REMOTE_ADDR" = "127.0.0.1" || exit 12
+""")
+        helper.chmod(0o700)
         self.start()
         self.invite = self.action("setup", name=name, address=self.address, port=self.port)["token"]
 
@@ -38,6 +45,7 @@ class Node:
         self.proc = subprocess.Popen([os.getenv("TWINSYNC_TEST_BIN","target/debug/twinsync")], env=dict(
             os.environ, TWINSYNC_DATA=str(self.data), TWINSYNC_PORT=str(self.port),
             TWINSYNC_UI_SOCKET=str(self.data / "ui.sock"),
+            TWINSYNC_AUTH_HELPER=str(self.data / "test-admin"),
             TWINSYNC_VOLUME=str(self.share.parent)))
         self.token = ""
         ticket = secrets.token_hex(32)
@@ -77,20 +85,6 @@ def proxy_browser(node):
     work = node.data
     proxy = Path("packaging/twinsync.conf").read_text().replace(
         "/var/packages/TwinSync/var/ui.sock", str(work / "ui.sock"))
-    # Replay two independent authenticated CGI responses through nginx.
-    script = (Path("packaging/ui/launch.cgi").read_text()
-              .replace("/var/packages/TwinSync/var/data", ".")
-              .replace("/usr/syno/synoman/webman/modules/authenticate.cgi", "printf test-admin")
-              .replace("/etc/group", "./groups")
-              .replace('id -un "$user"', 'printf %s "$user"')
-              .replace('id -G "$user"', 'printf 101'))
-    (work / "groups").write_text("administrators:x:101:\n")
-    for query, name in [("window=1","window"), ("","standalone")]:
-        launch = subprocess.check_output(["sh","-c",script], cwd=work, text=True,
-                                          env={"REQUEST_METHOD":"GET","QUERY_STRING":query})
-        headers, html = launch.split("\n\n",1)
-        assert "403" not in headers and "/twinsync/#login=" in html
-        (work / name).write_text(html)
     (work / "desktop").write_text('<!doctype html><style>v-app-window{display:block;height:700px}</style><body></body>')
     (work / "nginx.conf").write_text(f"""
         daemon off; master_process off; pid nginx.pid; error_log stderr;
@@ -101,12 +95,11 @@ def proxy_browser(node):
             listen 127.0.0.1:{port};
             root {work}; default_type text/html;
             location = / {{ try_files /desktop =404; }}
-            location = /webman/3rdparty/TwinSync/launch.cgi {{
-              if ($arg_window = 1) {{ rewrite ^ /window last; }}
-              rewrite ^ /standalone last;
+            location = /webapi/entry.cgi {{
+              default_type application/json;
+              return 200 '{{"success":true,"data":{{"synotoken":"test-csrf"}}}}';
             }}
-            location = /window {{ internal; }}
-            location = /standalone {{ internal; }}
+            location /webman/ {{ return 403; }}
             {proxy}
             location / {{ return 404; }}
           }}

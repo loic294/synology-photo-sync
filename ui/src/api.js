@@ -27,6 +27,18 @@ export async function request(endpoint, {body, query, headers, signal} = {}) {
 }
 
 export async function login() {
+  if (api.pathname === '/twinsync/api/') {
+    const response = await fetch('/webapi/entry.cgi?api=SYNO.API.Auth&version=6&method=token', {
+      cache: 'no-store', redirect: 'error', credentials: 'same-origin',
+    })
+    if (!response.ok) throw new Error(`DSM sign-in failed (${response.status}). Reopen DSM and retry.`)
+    const result = await response.json()
+    const headers = {'X-TwinSync-Login':'1'}
+    const csrf = result.data?.synotoken ?? result.data?.SynoToken
+    if (result.success && csrf) headers['X-Syno-Token'] = csrf
+    token = (await request('dsm-login', {body:{}, headers})).token
+    return
+  }
   const ticket = new URLSearchParams(location.hash.slice(1)).get('login')
   if (!ticket) return
   history.replaceState(null, '', location.pathname + location.search)

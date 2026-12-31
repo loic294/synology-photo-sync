@@ -2,7 +2,7 @@
 SYNO.namespace('SYNO.SDS.App.TwinSync')
 SYNO.SDS.App.TwinSync.Instance = Vue.extend({
   render(h) {
-    const launch = '/webman/3rdparty/TwinSync/launch.cgi'
+    const launch = '/twinsync/'
     return h('v-app-instance', {props: {className: 'SYNO.SDS.App.TwinSync.Instance'}}, [
       h('v-app-window', {
         ref: 'appWindow',
@@ -17,7 +17,7 @@ SYNO.SDS.App.TwinSync.Instance = Vue.extend({
             style: {alignSelf: 'flex-end', padding: '6px 12px'},
           }, 'Open in browser'),
           h('iframe', {
-            attrs: {src: launch + '?window=1', title: 'TwinSync'},
+            attrs: {src: launch, title: 'TwinSync'},
             style: {flex: '1', width: '100%', minHeight: '0', border: '0'},
           }),
         ]),

@@ -29,8 +29,7 @@ class Launcher(Workspace):
     def setUp(self):
         super().setUp()
         self.env = {"HTTPS": "on", "REQUEST_METHOD": "GET", "HTTP_HOST": "untrusted.local"}
-        self.script = ((HERE / "ui/launch.cgi").read_text()
-                       .replace("/var/packages/TwinSync/var/data", ".")
+        self.script = ((HERE / "check-admin").read_text()
                        .replace("/usr/syno/synoman/webman/modules/authenticate.cgi", "./authenticate")
                        .replace("/etc/group", "./groups")
                        .replace('id -un "$user"', 'printf %s "$user"')
@@ -42,42 +41,24 @@ class Launcher(Workspace):
             file = self.work / name
             file.write_text(f"#!/bin/sh\nprintf '%s\\n' '{value}'\n")
             file.chmod(0o700)
-        return subprocess.check_output(["/bin/sh", "-c", self.script], env=self.env,
-                                       cwd=self.work, text=True)
+        return subprocess.run(["/bin/sh", "-c", self.script], env=self.env,
+                              cwd=self.work, capture_output=True, text=True)
 
     def test_admin_handoff(self):
-        response = self.launch()
-        token = re.search(r"/twinsync/#login=([a-f0-9]{64})", response)[1]
-        self.assertNotIn("untrusted.local", response)
-        self.assertNotIn(token, response.split("\n\n")[0])
-        file = self.work / f"login-{token}"
-        self.assertEqual(file.read_text(), "Admin Name\n")
-        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
-        (self.work / "port").write_text("9843\n")
-        self.assertNotIn(":9843", self.launch())
-
-    def test_proxy_handoff(self):
+        result = self.launch()
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(result.stdout)
         self.env.pop("HTTPS")
-        self.env.update(HTTP_HOST="nas.example", HTTP_X_FORWARDED_HOST="other.example")
-        for query in ("", "window=1"):
-            self.env["QUERY_STRING"] = query
-            response = self.launch()
-            self.assertNotIn("403 Forbidden", response)
-            self.assertIn("frame-ancestors 'self'", response)
-            self.assertRegex(response, r'location.replace\("/twinsync/#login=[a-f0-9]{64}"\)')
-            self.assertNotIn(".example", response)
-            self.assertNotIn("8743", response)
+        self.assertEqual(self.launch().returncode, 0)
+        self.assertFalse(list(self.work.glob("login-*")))
 
     def test_fail_closed(self):
-        self.assertIn("403", self.launch(user=""))
-        self.assertIn("403", self.launch(groups="1101 1010"))
-        self.assertIn("403", self.launch(user="-u"))
-        self.env.pop("HTTPS")
-        self.assertIn("403", self.launch(user=""))
-        self.assertIn("403", self.launch(groups="100"))
-        self.env["REQUEST_METHOD"] = "POST"
-        self.assertIn("403", self.launch())
-        self.assertFalse(list(self.work.glob("login-*")))
+        self.env["HTTP_REMOTE_USER"] = "admin"
+        self.assertEqual(self.launch(user="").returncode, 10)
+        self.assertEqual(self.launch(groups="1101 1010").returncode, 13)
+        self.assertEqual(self.launch(user="-u").returncode, 10)
+        self.script = self.script.replace("./authenticate", "false")
+        self.assertEqual(self.launch().returncode, 11)
 
     def test_upgrade_preserves_private_state(self):
         def prepare():
@@ -173,7 +154,8 @@ class Distribution(Workspace):
                     validate_elf(payload.extractfile("bin/twinsync").read(), machine)
                     self.assertIn(b"8743/tcp", payload.extractfile(service).read())
                     self.assertIn(b"/twinsync/", payload.extractfile(proxy["relpath"]).read())
-                    self.assertTrue(payload.getmember("ui/launch.cgi").mode & 0o100)
+                    self.assertTrue(payload.getmember("bin/check-admin").mode & 0o100)
+                    self.assertNotIn("ui/launch.cgi", payload.getnames())
                     name = re.search(r'dsmappname="([^"]+)"', info)[1]
                     app = json.load(payload.extractfile("ui/config"))["TwinSync.js"][name]
                     self.assertEqual(app["type"], "app")

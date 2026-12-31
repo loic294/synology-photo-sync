@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+PATH=/usr/bin:/bin:/usr/syno/bin
+export PATH
+
+# Only DSM may establish the account name. Never trust a client-supplied user.
+user=$(/usr/syno/synoman/webman/modules/authenticate.cgi) || exit 11
+case "$user" in ''|-*|*'
+'*) exit 10 ;; esac
+gid=$(awk -F: '$1=="administrators" { print $3 }' /etc/group) || exit 12
+case "$gid" in ''|*[!0-9]*) exit 12 ;; esac
+[ "$(id -un "$user")" = "$user" ] || exit 10
+groups=$(id -G "$user") || exit 12
+case " $groups " in *" $gid "*) exit 0 ;; *) exit 13 ;; esac

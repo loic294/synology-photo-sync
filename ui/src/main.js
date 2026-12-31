@@ -196,7 +196,7 @@ class PhotoSync extends HTMLElement {
     const current = state?.roots.find(r => r.id === v.root)
     const item = v.list?.items.find(i => i.id === id)
     switch (action) {
-      case 'retry': return this.load()
+      case 'retry': return this.open()
       case 'home': case 'settings': return this.go({scope:action})
       case 'trash': case 'conflicts': return this.go({scope:action,queue:action})
       case 'root-conflicts': return this.go({scope:'folder',root:v.root,tab:'queues',queue:'conflicts'})

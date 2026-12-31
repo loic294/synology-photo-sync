@@ -54,7 +54,8 @@ pub async fn serve_desktop(app: App, path: PathBuf) -> Result<()> {
     // DSM's nginx runs as a different user. Only the browser routes are exposed;
     // requests still require an administrator ticket or an authenticated session.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-    axum::serve(listener, browser_routes().with_state(app)).await?;
+    let desktop = browser_routes().route("/api/dsm-login", post(dsm_login));
+    axum::serve(listener, desktop.with_state(app)).await?;
     Ok(())
 }
 async fn asset(uri: Uri) -> Response {
@@ -126,12 +127,49 @@ async fn login(State(a): State<App>, Json(v): Json<Value>) -> Response {
         let user = std::fs::read_to_string(&file)?;
         std::fs::remove_file(file)?;
         ensure!(!user.trim().is_empty(), "Unauthorized");
-        let key = uid();
-        let mut sessions = a.sessions.lock().unwrap();
-        sessions.retain(|_, expiry| *expiry > now());
-        sessions.insert(key.clone(), now() + 28800);
-        Ok(json!({"token":key}))
+        Ok(new_session(&a))
     })())
+}
+fn new_session(a: &App) -> Value {
+    let key = uid();
+    let mut sessions = a.sessions.lock().unwrap();
+    sessions.retain(|_, expiry| *expiry > now());
+    sessions.insert(key.clone(), now() + 28800);
+    json!({"token":key})
+}
+
+async fn dsm_login(State(a): State<App>, h: HeaderMap, Json(_): Json<Value>) -> Response {
+    let result: Result<Value>=async{
+        let header=|name:&str|h.get(name).and_then(|v|v.to_str().ok()).unwrap_or("");
+        ensure!(header("x-twinsync-login")=="1" && !header("cookie").is_empty(),"Unauthorized");
+        let helper=std::env::var_os("TWINSYNC_AUTH_HELPER").context("DSM authentication helper not configured")?;
+        let mut command=tokio::process::Command::new(helper);
+        command.env_clear().kill_on_drop(true)
+            .env("REQUEST_METHOD","GET")
+            .env("HTTP_COOKIE",header("cookie"))
+            .env("HTTP_X_SYNO_TOKEN",header("x-syno-token"))
+            .env("HTTP_HOST",header("host"))
+            .env("HTTP_USER_AGENT",header("user-agent"))
+            .env("REMOTE_ADDR",header("x-twinsync-client"))
+            .env("SERVER_ADDR",header("x-twinsync-server"))
+            .env("SERVER_PORT",header("x-twinsync-port"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if header("x-twinsync-scheme")=="https"{command.env("HTTPS","on");}
+        let status=tokio::time::timeout(Duration::from_secs(10),command.status()).await.context("DSM sign-in timed out")??;
+        if !status.success(){
+            warn!(code=?status.code(),"DSM administrator check rejected");
+            match status.code(){
+                Some(10)=>anyhow::bail!("Unauthorized"),
+                Some(11)=>anyhow::bail!("DSM could not validate the session. Sign in again on this hostname and retry. (DSM-11)"),
+                Some(13)=>anyhow::bail!("TwinSync requires a DSM administrator account. (DSM-13)"),
+                _=>anyhow::bail!("Unable to verify DSM administrator membership. (DSM-12)"),
+            }
+        }
+        Ok(new_session(&a))
+    }.await;
+    ([("cache-control", "no-store")], response(result)).into_response()
 }
 async fn logs(
     State(a): State<App>,

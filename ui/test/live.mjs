@@ -13,6 +13,7 @@ try {
     if (new URL(request.url()).origin !== desktop) errors.push('Escaped DSM origin')
   })
   await page.goto(desktop)
+  await page.context().addCookies([{name:'id', value:'test-session',url:desktop,httpOnly:true}])
   // Replace only the DSM-provided components; run the actual packaged window and service.
   await page.evaluate(() => {
     window.SYNO = {namespace(){}, SDS:{App:{TwinSync:{}}}}
@@ -47,6 +48,14 @@ try {
   const standalone = await popup
   await standalone.getByRole('heading',{name:'Home'}).waitFor()
   assert.equal(standalone.url(),`${desktop}/twinsync/`)
+  await standalone.reload()
+  await standalone.getByRole('heading',{name:'Home'}).waitFor()
+  await standalone.goto(`${desktop}/webman/3rdparty/TwinSync/launch.cgi`)
+  await standalone.getByRole('heading',{name:'Home'}).waitFor()
+  assert.equal(standalone.url(),`${desktop}/twinsync/`)
+  await page.context().clearCookies()
+  await standalone.reload()
+  await standalone.getByText('Sign in through DSM').waitFor()
   assert.equal((await page.request.get(`${desktop}/twinsync/`)).headers()['content-security-policy'], "frame-ancestors 'self'")
   assert.equal((await page.request.get(`${desktop}/twinsync/api/state`)).status(),401)
   assert.equal((await page.request.get(`${desktop}/twinsync/api/logs`)).status(),404)

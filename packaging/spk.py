@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 DIST = ROOT / "dist"
 TARGETS = {"r1000": ("x86_64", 62), "rtd1296": ("aarch64", 183)}
-BUILD = 3
+BUILD = 4
 DESCRIPTION = "Bidirectional folder synchronization between two Synology NAS."
 
 
@@ -66,10 +66,11 @@ def icon(size):
 def package(arch, version, binary, icons):
     validate_elf(binary, TARGETS[arch][1])
     payload = {name: (HERE / name).read_bytes() for name in (
-        "port_conf/TwinSync.sc", "twinsync.conf", "ui/config", "ui/TwinSync.js", "ui/launch.cgi")}
+        "port_conf/TwinSync.sc", "twinsync.conf", "ui/config", "ui/TwinSync.js")}
+    payload["bin/check-admin"] = (HERE / "check-admin").read_bytes()
     payload["bin/twinsync"] = binary
     payload.update({f"ui/images/icon_{n}.png": data for n, data in icons.items()})
-    tgz = gzip.compress(archive(payload, {"bin/twinsync", "ui/launch.cgi"}), mtime=0)
+    tgz = gzip.compress(archive(payload, {"bin/twinsync", "bin/check-admin"}), mtime=0)
     fields = {
         "package": "TwinSync", "displayname": "TwinSync", "maintainer": "TwinSync",
         "version": version, "arch": arch, "os_min_ver": "7.4-90080",
