@@ -184,7 +184,12 @@ fn checked_store(root: &Path, acl_tool: &Path) -> Result<File> {
         ".twinsync must be on the mapped filesystem"
     );
     if meta.mode() & 0o077 != 0 {
-        check_dsm_access(&dir, acl_tool)?;
+        check_dsm_access(&dir, acl_tool).inspect_err(|error| {
+            tracing::warn!(
+                mode = format_args!("{:o}", meta.mode() & 0o777),
+                "Private staging ACL check failed: {error:#}"
+            );
+        })?;
     }
     Ok(dir)
 }
@@ -215,14 +220,18 @@ fn check_dsm_access(dir: &File, acl_tool: &Path) -> Result<()> {
 }
 
 fn verify_acl(text: &str) -> Result<()> {
-    let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .map(|(i, s)| (i + 1, s.trim()))
+        .filter(|(_, s)| !s.is_empty());
     ensure!(
-        lines.next() == Some("ACL version: 1"),
+        lines.next().map(|(_, s)| s) == Some("ACL version: 1"),
         "Missing or unsupported .twinsync ACL"
     );
     let archive = lines
         .next()
-        .and_then(|line| line.strip_prefix("Archive:"))
+        .and_then(|(_, line)| line.strip_prefix("Archive:"))
         .context("Missing .twinsync ACL flags")?;
     ensure!(
         archive
@@ -233,60 +242,75 @@ fn verify_acl(text: &str) -> Result<()> {
     ensure!(
         lines
             .next()
-            .and_then(|line| line.strip_prefix("Owner:"))
+            .and_then(|(_, line)| line.strip_prefix("Owner:"))
             .map(str::trim)
             == Some("[TwinSync(user)]"),
         "DSM does not identify TwinSync as the .twinsync owner"
     );
     let mut writable = false;
-    for line in lines {
-        let (index, entry) = line
-            .strip_prefix('[')
-            .and_then(|line| line.split_once(']'))
-            .context("Invalid .twinsync ACL entry")?;
-        let (entry, level) = entry
-            .trim()
-            .strip_suffix(')')
-            .and_then(|s| s.rsplit_once("(level:"))
-            .context("Invalid .twinsync ACL level")?;
-        ensure!(
-            index.trim().parse::<u32>().is_ok() && level.trim().parse::<u32>().is_ok(),
-            "Invalid .twinsync ACL index or level"
-        );
-        let fields: Vec<_> = entry.trim().split(':').collect();
-        let [kind, name, effect, rights, inheritance] = fields.as_slice() else {
-            anyhow::bail!("Unrecognized .twinsync ACL entry")
-        };
-        ensure!(
-            rights.len() == 13
-                && rights
-                    .bytes()
-                    .zip(b"rwxpdDaARWcCo")
-                    .all(|(b, expected)| b == b'-' || b == *expected)
-                && inheritance.len() == 4
-                && inheritance.bytes().all(|b| b"fdin-".contains(&b)),
-            "Invalid .twinsync ACL permissions"
-        );
-        // Denials never grant access. Do not infer group membership or assume
-        // that an inherited grant to someone else is cancelled by a denial.
-        if *effect == "deny" {
-            ensure!(
-                !(*kind == "user" && *name == "TwinSync") && *kind != "everyone",
-                "Cannot confirm TwinSync access with an explicit .twinsync ACL denial"
-            );
+    for (position, (line_number, line)) in lines.enumerate() {
+        // synoacltool may separate the owner header from the ACEs with a dashed rule.
+        if position == 0 && line.len() >= 3 && line.bytes().all(|b| b == b'-') {
             continue;
         }
-        ensure!(
-            *effect == "allow" && *kind == "user" && *name == "TwinSync",
-            ".twinsync ACL is not private: expected grants only to the TwinSync user"
-        );
-        writable |= rights.starts_with("rwx") && !inheritance.contains('i');
+        writable |=
+            verify_acl_entry(line).with_context(|| format!("DSM ACL line {line_number}"))?;
     }
     ensure!(
         writable,
         "No applicable TwinSync read/write/traverse grant on .twinsync"
     );
     Ok(())
+}
+
+fn verify_acl_entry(line: &str) -> Result<bool> {
+    let (index, entry) = line
+        .strip_prefix('[')
+        .and_then(|line| line.split_once(']'))
+        .with_context(|| {
+            format!(
+                "Invalid .twinsync ACL entry (expected [index], {} bytes, {} colons)",
+                line.len(),
+                line.matches(':').count()
+            )
+        })?;
+    let (entry, level) = entry
+        .trim()
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once("(level:"))
+        .context("Invalid .twinsync ACL level")?;
+    ensure!(
+        index.trim().parse::<u32>().is_ok() && level.trim().parse::<u32>().is_ok(),
+        "Invalid .twinsync ACL index or level"
+    );
+    let fields: Vec<_> = entry.trim().split(':').collect();
+    let [kind, name, effect, rights, inheritance] = fields.as_slice() else {
+        anyhow::bail!("Unrecognized .twinsync ACL entry")
+    };
+    ensure!(
+        rights.len() == 13
+            && rights
+                .bytes()
+                .zip(b"rwxpdDaARWcCo")
+                .all(|(b, expected)| b == b'-' || b == *expected)
+            && inheritance.len() == 4
+            && inheritance.bytes().all(|b| b"fdin-".contains(&b)),
+        "Invalid .twinsync ACL permissions"
+    );
+    // Denials never grant access. Do not infer group membership or assume
+    // that an inherited grant to someone else is cancelled by a denial.
+    if *effect == "deny" {
+        ensure!(
+            !(*kind == "user" && *name == "TwinSync") && *kind != "everyone",
+            "Cannot confirm TwinSync access with an explicit .twinsync ACL denial"
+        );
+        return Ok(false);
+    }
+    ensure!(
+        *effect == "allow" && *kind == "user" && *name == "TwinSync",
+        ".twinsync ACL is not private: expected grants only to the TwinSync user"
+    );
+    Ok(rights.starts_with("rwx") && !inheritance.contains('i'))
 }
 
 // Use the pinned directory for enumeration too. Stop at the first entry
@@ -861,8 +885,14 @@ mod tests {
         fs::create_dir(&store_path)?;
         fs::set_permissions(&store_path, fs::Permissions::from_mode(0o777))?;
         let acl = "ACL version: 1\nArchive: is_inherit,is_support_ACL\nOwner: [TwinSync(user)]\n\
+            --------------------- \n\
             [5] user:TwinSync:allow:rwxpdDaARWc--:fd-- (level:4)\n\
             [5] user:TwinSync:allow:rwxpdDaARWc--:fd-- (level:3)\n";
+        verify_acl(&acl.replace("--------------------- ", ""))?;
+        verify_acl(acl)?;
+        let error = verify_acl(&format!("{acl}unexpected private account")).unwrap_err();
+        assert!(error.to_string().contains("line 7"));
+        assert!(!format!("{error:#}").contains("private account"));
         let tool = root.join("synoacltool");
         fs::write(&tool, format!("#!/bin/sh\nset -eu\ntest \"$1\" = -get\ntest \"$2\" = .\ntest -f ../synoacltool\nprintf '%s' '{acl}'\n"))?;
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
@@ -874,6 +904,13 @@ mod tests {
             acl.replace("rwxpdDaARWc--", "r-x----------"),
             acl.replace("fd--", "fdi-"),
             acl.replace("is_support_ACL", "unknown"),
+            acl.replace("--------------------- ", "----- unexpected"),
+            acl.replace(
+                "--------------------- ",
+                "---------------------\n---------------------",
+            ),
+            format!("{acl}---------------------\n"),
+            format!("{acl}-----[6] group:users:allow:r-x----------:fd-- (level:1)\n"),
             format!("{acl}[6] user:TwinSync:deny:-w-----------:---- (level:0)\n"),
             format!("{acl}[6] group:users:allow:r-x----------:fd-- (level:1)\n"),
             format!("{acl}[7] everyone::allow:rwxpdDaARWc--:fd-- (level:0)\n"),

@@ -151,7 +151,10 @@ sudo -u TwinSync /usr/syno/bin/synoacltool -get "$PWD/.twinsync"
 Build `0.1.0-14` and later check DSM ACLs when group or other mode bits are set.
 The ACL must identify the TwinSync owner and grant it read, write and traverse
 access without granting others access. The check accepts multiple inheritance
-levels. If the tool fails or its output is ambiguous, the package stops the
+levels and the optional dashed separator after `Owner:`. For an ACL entry
+error, compare the line number in **Logs** on the receiver with the command
+output. TwinSync does not include account names or raw ACL entries in the log.
+If the tool fails or its output is ambiguous, the package stops the
 operation and reports why. Do not grant the package root access or recursively
 change the share's permissions.
 
