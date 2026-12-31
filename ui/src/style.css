@@ -63,12 +63,15 @@ aside nav button,footer {
   width:100%; display:flex; align-items:center; gap:11px; padding:10px 12px;
   border-radius:5px; margin-bottom:3px; font-weight:500; text-align:left;
 }
-aside nav button span {overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+aside nav button span {min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 aside nav button svg,footer svg {color:var(--muted)}
 aside nav button:hover:not(:disabled) {background:#e9eff5}
 aside nav button[aria-current], aside nav button[aria-current] svg {color:#045fae; background:#dcecff; font-weight:600}
-aside nav button b {margin-left:auto; font-size:13px; color:var(--warning)}
-aside nav[aria-label=Folders] button svg {color:#bd801e; fill:#fff0c4}
+aside nav button b {flex:none; white-space:nowrap; margin-left:auto; font-size:13px; color:var(--warning)}
+aside nav[aria-label=Folders] button svg {color:var(--blue)}
+aside nav[aria-label=Folders] [data-icon=FolderCheck] svg {color:var(--success)}
+aside nav[aria-label=Folders] [data-icon=FolderClock] svg {color:var(--warning)}
+.totals b,.conflict-selection label {white-space:nowrap}
 .folder-title, .heading, .toolbar, .actions, .decisions, page-controls {display:flex; align-items:center; gap:9px; flex-wrap:wrap}
 .folder-title {border-top:1px solid var(--line); margin:16px 0 5px; padding:12px 4px 0 12px; justify-content:space-between}
 .folder-title h3 {color:var(--muted); font-size:13px}
@@ -128,6 +131,13 @@ progress::-moz-progress-bar {background:var(--blue)}
 .conflict-selection {display:grid; grid-template-columns:auto 20px; align-items:center; gap:8px}
 .conflict-selection .loading {color:var(--blue)}
 .heading .toolbar {margin:0}
+.sync-summary {border:1px solid var(--line); border-radius:8px; padding:16px 18px; margin:16px 0}
+.sync-summary div {display:flex; align-items:baseline; gap:6px 14px; flex-wrap:wrap; color:var(--muted)}
+.sync-summary div>:last-child {margin-left:auto}
+.sync-summary strong {color:var(--ink)}
+.sync-summary strong:last-child {color:var(--blue)}
+.sync-summary progress {height:9px; margin:11px 0}
+.sync-summary div:last-child {font-size:13px}
 page-controls {margin-left:auto; font-size:13px}
 .file-row,.conflict-row,.conflict-row button {display:flex; align-items:center; gap:12px; text-align:left}
 .file-row {padding:14px 18px; flex-wrap:wrap}

@@ -80,7 +80,8 @@ async function open(t, overrides = {}, width = 1200) {
       const total = searchParams.get('queue') === 'conflicts' ? 1001 : 1
       const offset = Number(searchParams.get('offset'))
       const length = Math.min(total-offset, Number(searchParams.get('limit')))
-      return json({total, items:Array.from({length},(_,i) => file(i+offset))})
+      return json({total, items:Array.from({length},(_,i) => file(i+offset)),
+        transfer: {done:10485760,total:41943040,bytesPerSecond:1048576}})
     }
     if (pathname === '/api/preview') {
       return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect height="60" width="60" fill="#6ab"/></svg>'})
@@ -181,8 +182,13 @@ test('conflict details, lazy thumbnails, paged selection and 1,001 decisions', a
   assert.equal(await page.locator('.different').count(),6)
   assert.ok(requests.filter(p => p === '/api/preview').length < 50)
   await fits()
+  const images = await page.locator('.conflict-row img').nth(1).elementHandle()
+  const first = await page.locator('.conflict-row img').first().elementHandle()
   await page.locator('[data-action=inspect]').nth(1).click()
   await page.getByText('Not present on this NAS').waitFor()
+  assert.ok(await first.evaluate(img => img.isConnected))
+  assert.ok(await images.evaluate(img => img.isConnected))
+  assert.equal(await page.locator('.version img').getAttribute('src'),await images.getAttribute('src'))
   await action('select')
   await action('next')
   await page.getByText('1 selected',{exact:true}).waitFor()
@@ -244,6 +250,21 @@ test('conflict reloads retain the current page and details until the new list ar
   await page.locator('.versions h2').filter({hasText:'Preview <50>'}).waitFor()
 })
 
+test('folder icons reflect status and the conflict badge never wraps', async t => {
+  const base=fixture().roots[0]
+  const roots=[
+    {...base,local:'/volume1/Very long shared folder name that must truncate',conflicts:3193},
+    {...base,id:'sync',conflicts:0},
+    {...base,id:'complete',conflicts:0,syncing:0,queues:[]},
+  ]
+  const {page}=await open(t,{roots})
+  const folders=page.locator('[aria-label=Folders] button')
+  assert.deepEqual(await folders.evaluateAll(nodes=>nodes.map(n=>n.dataset.icon)),['FolderClock','FolderSync','FolderCheck'])
+  const badge=folders.first().locator('b')
+  assert.equal(await badge.textContent(),'3,193')
+  assert.ok(await badge.evaluate(n=>n.offsetHeight<=Math.ceil(parseFloat(getComputedStyle(n).lineHeight)) && n.getBoundingClientRect().right<=n.parentElement.getBoundingClientRect().right))
+})
+
 test('queue details report file counts while Syncing reports transfer bytes', async t => {
   const {page,action,push,state} = await open(t)
   await action('folder')
@@ -262,6 +283,15 @@ test('queue details report file counts while Syncing reports transfer bytes', as
   await page.click('[data-tab=syncing]')
   await page.getByText('256 B / 1 KiB').waitFor()
   assert.equal(await bar.getAttribute('max'),'1024')
+  const summary=page.locator('.sync-summary')
+  for (const label of ['499 / 502 files','10 MiB / 40 MiB','25%','8.39 Mbps','Time remaining: 30s']) {
+    assert.ok((await summary.innerText()).includes(label))
+  }
+  assert.equal(await summary.locator('progress').getAttribute('value'),'10485760')
+  await page.waitForLoadState('networkidle')
+  push({state,list:{total:1,items:[file(0)],transfer:{done:10485760,total:41943040,bytesPerSecond:0}}})
+  await summary.getByText('Time remaining: Estimating…').waitFor()
+  assert.ok((await summary.innerText()).includes('0.00 Mbps'))
 })
 
 test('local logs show the selected tail and export exactly the visible snapshot', async t => {

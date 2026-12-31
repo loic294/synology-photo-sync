@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -12,9 +12,36 @@ pub struct Count {
 pub struct Progress {
     jobs: HashMap<String, [Option<Count>; 2]>,
     viewers: HashMap<String, BTreeSet<String>>,
+    transfers: HashMap<String, VecDeque<(Instant, u64)>>,
 }
 
+const WINDOW: Duration = Duration::from_millis(2500);
+
 impl Progress {
+    pub fn record_transfer(&mut self, root: &str, bytes: u64, now: Instant) {
+        let samples = self.transfers.entry(root.to_owned()).or_default();
+        while samples
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) >= WINDOW)
+        {
+            samples.pop_front();
+        }
+        samples.push_back((now, bytes));
+    }
+
+    pub fn rate(&self, root: &str, now: Instant) -> (f64, Option<Instant>) {
+        let mut samples = self
+            .transfers
+            .get(root)
+            .into_iter()
+            .flatten()
+            .filter(|(t, _)| now.duration_since(*t) < WINDOW)
+            .peekable();
+        let expiry = samples.peek().map(|(t, _)| *t + WINDOW);
+        let bytes: u64 = samples.map(|(_, n)| n).sum();
+        (bytes as f64 / WINDOW.as_secs_f64(), expiry)
+    }
+
     pub fn counts(&self, id: &str) -> Count {
         let Some(parts) = self.jobs.get(id) else {
             return Count::default();

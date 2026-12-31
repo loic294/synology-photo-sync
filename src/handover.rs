@@ -345,7 +345,7 @@ mod tests {
                                 INSERT INTO pairs SELECT 'r',x,'',json_object('dir',0,'path','left'),json_object('dir',0,'path','right'),NULL FROM paths;
                                 INSERT INTO jobs VALUES(91,'id','r','conflicts','p','{}','manual',7,'error',0);
                                 INSERT INTO history VALUES('r','files',9);
-                                INSERT INTO completed_files VALUES('r','1');
+                                INSERT INTO completed_files(root,path) VALUES('r','1');
                                 INSERT INTO marks VALUES('r','p',0,'digest');
                                 INSERT INTO settings VALUES('dir:r','2'),('next:r','100'),('private','source');")?;
         let mut n = 1;

@@ -3,6 +3,9 @@ import {basename, btn, bytes, comparison, empty, esc, icon, meter, number, previ
 const count = (roots, key) => roots.reduce((sum, root) => sum + root[key], 0)
 const conflicts = roots => count(roots, 'conflicts')
 const pending = root => root.syncing ?? Math.max(0,root.total - root.done)
+const busyFolder = root => root.queues.some(q => q.name !== 'conflicts' && (q.active || q.total > q.done))
+const folderIcon = root => root.conflicts || root.paused || root.queues.some(q => q.failed) ? 'FolderClock' :
+  busyFolder(root) || pending(root) ? 'FolderSync' : 'FolderCheck'
 const rootName = root => basename(root.local)
 const disabled = condition => condition ? 'disabled' : ''
 const rootID = root => `data-root="${esc(root.id)}"`
@@ -24,7 +27,7 @@ export function navigation(state, view) {
     <div class="folder-title"><h3>Shared folders</h3>
       ${state.coordinator && state.paired ? btn('add', '', 'Plus', 'square', 'aria-label="Add folder" title="Add folder"') : ''}</div>
     <nav aria-label="Folders">${state.roots.map(r =>
-      nav(root === r.id, 'folder', rootName(r), 'Folder', `${rootID(r)} title="${esc(r.local)}"`,
+      nav(root === r.id, 'folder', rootName(r), folderIcon(r), `${rootID(r)} data-icon="${folderIcon(r)}" title="${esc(r.local)}"`,
         r.conflicts ? `<b>${number(r.conflicts)}</b>` : '')).join('')}</nav>
     <footer>${icon('HardDrive', 20)}<div>${esc(state.name)}<small>${state.coordinator ? 'Coordinator' : 'Replica'}</small></div></footer>`
 }
@@ -37,7 +40,7 @@ function status(roots, state, scoped = false) {
   const active = queues.filter(q => q.active > 0).length
   const failed = queues.some(q => q.failed > 0)
   const paused = roots.some(r => r.paused)
-  const busy = roots.some(r => !r.paused && r.queues.some(q => q.name !== 'conflicts' && q.total > q.done))
+  const busy = roots.some(r => !r.paused && busyFolder(r))
   const [glyph, label, tone] = scoped && paused ? ['Pause',active ? 'Pausing' : 'Paused','muted'] :
     !state.online ? ['CloudOff','Offline','muted'] :
     failed ? ['CircleAlert','Queue needs attention','warning'] :
@@ -88,6 +91,31 @@ function home(state) {
       </button>`).join('')}</div>`
 }
 
+function duration(seconds) {
+  const s = Math.ceil(seconds)
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`
+  return `${number(Math.floor(s / 3600))}h ${Math.floor(s / 60) % 60}m`
+}
+
+function transferSummary(state, root, transfer) {
+  const rate = state.online && !root.paused && pending(root) ? transfer?.bytesPerSecond || 0 : 0
+  const remaining = transfer ? transfer.total - transfer.done : null
+  const eta = root.paused ? 'Paused' : !state.online ? 'Offline' : !pending(root) ? '—' :
+    remaining === 0 ? 'Finishing…' : rate > 0 ? duration(remaining / rate) : 'Estimating…'
+  const done = transfer?.total ? transfer.done : root.done
+  const total = transfer?.total || root.total
+  const percent = total ? Math.min(100,Math.floor(100 * done / total)) : 0
+  return `<section class="sync-summary" aria-label="Folder transfer progress">
+    <div><strong>${number(root.done)} / ${number(root.total)} files</strong>
+      <span>${transfer ? `${bytes(transfer.done)} / ${bytes(transfer.total)}` : 'Calculating size…'}</span>
+      <strong>${percent}%</strong></div>
+    ${meter(done,total,'Folder transfer progress')}
+    <div><span title="Average over the last 2.5 seconds">${(rate * 8 / 1e6).toFixed(2)} Mbps</span>
+      <span>Time remaining: ${eta}</span></div>
+  </section>`
+}
+
 function folder(state, root, view) {
   const {tab, queue} = view
   const actions = state.coordinator ? `<div class="toolbar">
@@ -111,7 +139,7 @@ function folder(state, root, view) {
     const controls = state.coordinator && !root.paused && queue !== 'conflicts' ?
       btn('restart','Restart','RotateCcw') + btn('remove','Remove work','Trash2','danger') : ''
     body = tab === 'queues' ? `<div class="toolbar">${btn('back','Queues','ArrowLeft')}
-      <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : root.paused ? '' : '<p>Transfers start in queue order.</p>'
+      <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : transferSummary(state, root, view.list?.transfer)
     if (queue === 'files' || queue === 'folders') body += '<p>Counts include files on both NAS. Each copy is counted once.</p>'
     body += list(state, view)
   }

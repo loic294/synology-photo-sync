@@ -127,6 +127,7 @@ impl App {
             WHERE kind='sync' AND (json_extract(body,'$.versions[0].dir')=0
                 OR json_extract(body,'$.versions[1].dir')=0);
         UPDATE jobs SET status='ready' WHERE status='running';")?;
+        init_sync_bytes(&db)?;
         index::init(&db)?;
         let config = match get(&db, "config")? {
             Some(s) => serde_json::from_str(&s)?,
@@ -369,6 +370,53 @@ pub fn claim(db: &mut Connection, kind: &str) -> Result<Option<Job>> {
     tx.commit()?;
     Ok(next)
 }
+// Keep folder totals independent of pagination. Never sum the entire inventory
+// or reparse every queued job on each chunk notification.
+fn init_sync_bytes(db: &Connection) -> Result<()> {
+    if db.table_exists(None, "sync_bytes")? {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE;
+        ALTER TABLE completed_files ADD COLUMN size INTEGER;
+        UPDATE completed_files SET size=coalesce((SELECT json_extract(p.a,'$.size')
+            FROM pairs p WHERE p.root=completed_files.root AND p.path=completed_files.path),0);
+        CREATE TABLE sync_bytes(root TEXT PRIMARY KEY, completed INTEGER DEFAULT 0,
+            queued INTEGER DEFAULT 0, staged INTEGER DEFAULT 0);
+        CREATE VIEW transfer_sizes AS SELECT id,root,bytes,
+            coalesce(json_extract(body,'$.versions[' || json_extract(body,'$.source') || '].size'),0) AS size
+            FROM jobs WHERE kind='sync' AND json_extract(body,'$.action') IN ('create','both');
+        INSERT INTO sync_bytes(root,completed) SELECT root,sum(size) FROM completed_files GROUP BY root;
+        INSERT INTO sync_bytes(root,queued,staged) SELECT root,sum(size),sum(bytes)
+            FROM transfer_sizes GROUP BY root
+            ON CONFLICT(root) DO UPDATE SET queued=excluded.queued,staged=excluded.staged;
+
+        CREATE TRIGGER size_completed AFTER INSERT ON completed_files BEGIN
+            UPDATE completed_files SET size=coalesce((SELECT json_extract(a,'$.size') FROM pairs
+                WHERE root=new.root AND path=new.path),0) WHERE rowid=new.rowid AND new.size IS NULL;
+            INSERT INTO sync_bytes(root,completed) SELECT root,size FROM completed_files WHERE rowid=new.rowid
+                ON CONFLICT(root) DO UPDATE SET completed=completed+excluded.completed;
+        END;
+        CREATE TRIGGER size_retired AFTER DELETE ON completed_files BEGIN
+            UPDATE sync_bytes SET completed=completed-old.size WHERE root=old.root;
+        END;
+        CREATE TRIGGER size_changed AFTER UPDATE OF size ON completed_files WHEN old.size IS NOT NULL BEGIN
+            UPDATE sync_bytes SET completed=completed+new.size-old.size WHERE root=new.root;
+        END;
+        CREATE TRIGGER size_queued AFTER INSERT ON jobs WHEN new.kind='sync' BEGIN
+            INSERT INTO sync_bytes(root,queued,staged) SELECT root,size,bytes FROM transfer_sizes WHERE id=new.id
+                ON CONFLICT(root) DO UPDATE SET queued=queued+excluded.queued,staged=staged+excluded.staged;
+        END;
+        CREATE TRIGGER size_staged AFTER UPDATE OF bytes ON jobs WHEN new.kind='sync' BEGIN
+            UPDATE sync_bytes SET staged=staged+new.bytes-old.bytes WHERE root=new.root;
+        END;
+        CREATE TRIGGER size_dequeued BEFORE DELETE ON jobs WHEN old.kind='sync' BEGIN
+            UPDATE sync_bytes SET queued=queued-coalesce((SELECT size FROM transfer_sizes WHERE id=old.id),0),
+                staged=staged-old.bytes WHERE root=old.root;
+        END;
+        COMMIT;")?;
+    Ok(())
+}
+
 pub fn file_counts(db: &Connection, root: &str) -> Result<(u64, u64)> {
     Ok(db.query_row(
         "SELECT coalesce((SELECT files FROM completed_counts WHERE root=?1),0),
@@ -391,8 +439,14 @@ pub fn finish(db: &mut Connection, j: &Job) -> Result<()> {
                 .filter(|_| j.body["action"] == "move")
                 .unwrap_or(&j.path);
             tx.execute(
-                "INSERT OR IGNORE INTO completed_files(root,path) VALUES(?,?)",
-                (&j.root, path),
+                "INSERT OR IGNORE INTO completed_files(root,path,size) VALUES(?,?,?)",
+                (
+                    &j.root,
+                    path,
+                    j.body["versions"][source]["size"]
+                        .as_u64()
+                        .context("Missing file size")?,
+                ),
             )?;
         }
     }

@@ -174,6 +174,9 @@ def pause_folder(a,b):
         return next(i for i in a.api(f"list?queue=sync&root={root}")["items"] if i["path"]=="large")
     job=queued()
     assert job["bytes"]==offset
+    for node in a,b:
+        summary=node.api(f"list?queue=sync&root={root}&offset=50&limit=1")["transfer"]
+        assert summary["done"]==offset and summary["total"]==256*1024*1024,summary
     (a.share/"local").write_text("a")
     (b.share/"remote").write_text("b")
     (other[1]/"unaffected").write_text("other")

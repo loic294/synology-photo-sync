@@ -1,14 +1,14 @@
 import {
   ArrowLeft, ArrowLeftRight, ArrowRight, Camera, Check, ChevronLeft, ChevronRight,
   CircleAlert, CircleCheck, CloudOff, CloudSync, Download, File, FileCheck, FileText, Files, Film, Folder,
-  FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
+  FolderCheck, FolderClock, FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
   Settings, ShieldCheck, Trash2, X, createElement,
 } from 'lucide'
 import {request} from './api.js'
 
 const icons = {ArrowLeft, ArrowLeftRight, ArrowRight, Camera, Check, ChevronLeft, ChevronRight,
   CircleAlert, CircleCheck, CloudOff, CloudSync, Download, File, FileCheck, FileText, Files, Film, Folder,
-  FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
+  FolderCheck, FolderClock, FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
   Settings, ShieldCheck, Trash2, X}
 
 export const icon = (name, size = 17) => createElement(icons[name], {
@@ -113,36 +113,56 @@ const observer = new IntersectionObserver(entries => {
   }
 }, {rootMargin: '80px'})
 
+// List and detail previews share one request and object URL while either is visible.
+const previews = new Map()
 class FilePreview extends HTMLElement {
   connectedCallback() {
     const {path, dir} = this.dataset
     this.video = /\.(mp4|mov|m4v|webm|mkv|avi)$/i.test(path)
     const photo = /\.(jpe?g|png|webp|gif|avif|heic|bmp|tiff?)$/i.test(path)
     this.innerHTML = icon(dir ? 'Folder' : this.video ? 'Film' : photo ? 'Camera' : 'File', 24)
-    if (!dir && (photo || this.video)) observer.observe(this)
+    if (!dir && (photo || this.video)) {
+      this.key = JSON.stringify(this.dataset)
+      if (previews.has(this.key)) this.load()
+      else observer.observe(this)
+    }
   }
   async load() {
     const {root, path, side} = this.dataset
-    this.controller = new AbortController()
-    try {
-      const blob = await request('preview', {
-        query: {root, path, side},
-        signal: this.controller.signal,
+    let cached = previews.get(this.key)
+    if (!cached) {
+      const controller = new AbortController()
+      cached = {controller, users:0}
+      cached.ready = request('preview', {query:{root,path,side},signal:controller.signal}).then(blob => {
+        if (!controller.signal.aborted) cached.url = URL.createObjectURL(blob)
       })
-      if (!this.isConnected) return
+      previews.set(this.key,cached)
+    }
+    this.cached = cached
+    cached.users++
+    try {
+      if (!cached.url) await cached.ready
+      if (!this.isConnected || this.cached !== cached || !cached.url) return
       const media = document.createElement('img')
       media.alt = ''
-      media.onload = () => this.replaceChildren(media)
-      this.url = URL.createObjectURL(blob)
-      media.src = this.url
+      media.onload = () => {
+        if (this.cached === cached) this.replaceChildren(media)
+      }
+      media.src = cached.url
+      if (media.complete && media.naturalWidth) this.replaceChildren(media)
     } catch {
       // Unsupported formats, offline peers and canceled loads retain the file icon.
     }
   }
   disconnectedCallback() {
     observer.unobserve(this)
-    this.controller?.abort()
-    if (this.url) URL.revokeObjectURL(this.url)
+    const cached = this.cached
+    this.cached = null
+    if (cached && --cached.users === 0) {
+      previews.delete(this.key)
+      cached.controller.abort()
+      if (cached.url) URL.revokeObjectURL(cached.url)
+    }
   }
 }
 customElements.define('file-preview', FilePreview)
@@ -150,7 +170,7 @@ export function preview(item, side = item.local ? 'local' : 'remote') {
   const entry = item[side]
   return `<file-preview data-root="${esc(item.root)}" data-side="${side}"
     data-path="${esc(entry?.path || item.path)}" data-dir="${entry?.dir ? 'yes' : ''}"
-    data-version="${esc(entry?.modified)}" aria-hidden="true"></file-preview>`
+    data-version="${esc(entry?.hash || entry?.modified)}" aria-hidden="true"></file-preview>`
 }
 
 export function comparison(item, side, name) {

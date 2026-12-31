@@ -65,7 +65,11 @@ checks, reconnections and restarts do not start a new counting period.
 
 **Queues** shows progress in files. Scans count each copy on each NAS, while
 checks count each relative file path once. Folder discovery shows how many files
-it has found until the total is known. **Syncing** shows bytes transferred per file.
+it has found until the total is known. **Syncing** shows the whole folder's
+file and byte progress across all pages, including files already in sync.
+Speed averages acknowledged bytes in both directions over the last 2.5 seconds.
+Time remaining uses that rate and the remaining bytes, excluding metadata-only
+operations. Each file also has its own progress bar.
 
 ### Pause a shared folder
 

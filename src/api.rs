@@ -811,7 +811,25 @@ fn items(a: &App, side: usize, q: View) -> Result<Value> {
             "local":b["versions"][side],"remote":b["versions"][1-side]}),
         )
     }
-    Ok(json!({"total":total,"items":out}))
+    let mut list = json!({"total":total,"items":out});
+    if q.queue == "sync" && !root.is_empty() {
+        let (completed, queued, staged): (u64, u64, u64) = db
+            .query_row(
+                "SELECT completed,queued,staged FROM sync_bytes WHERE root=?",
+                [&root],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let (rate, _) = a
+            .counts
+            .lock()
+            .unwrap()
+            .rate(&root, std::time::Instant::now());
+        list["transfer"] =
+            json!({"done":completed+staged,"total":completed+queued,"bytesPerSecond":rate});
+    }
+    Ok(list)
 }
 async fn state(State(a): State<App>, h: HeaderMap) -> Response {
     response(
@@ -931,6 +949,15 @@ async fn stream(a: &App, mut s: WebSocket, q: View, remote: bool) -> Result<()> 
     }
     let mut subscription = progress::Subscription::new(a);
     loop {
+        let expiry = if q.queue == "sync" {
+            a.counts
+                .lock()
+                .unwrap()
+                .rate(&q.scope, std::time::Instant::now())
+                .1
+        } else {
+            None
+        };
         let mut packet = json!({"state":snapshot(a,side)?});
         if !q.queue.is_empty() {
             packet["list"] = items(a, side, q.clone())?;
@@ -942,6 +969,8 @@ async fn stream(a: &App, mut s: WebSocket, q: View, remote: bool) -> Result<()> 
         loop {
             tokio::select! {
                 _=s.recv()=>return Ok(()),
+                // Publish the falling edge of the rolling rate even when the transfer stalls.
+                _=async {if let Some(t)=expiry {tokio::time::sleep_until(t.into()).await}}, if expiry.is_some()=>break,
                 topic=events.recv()=>{
                     let topic=topic.unwrap_or_else(|_|"all".into());
                     if let Some(id)=topic.strip_prefix("count:"){

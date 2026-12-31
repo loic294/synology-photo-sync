@@ -354,8 +354,8 @@ async fn scan(app: &App, j: &Job) -> Result<()> {
         // Both manifests were confirmed unchanged. Reuse the last comparison,
         // including after a scheduled reset, without requesting either list again.
         tx.execute(
-            "INSERT OR IGNORE INTO completed_files(root,path)
-             SELECT p.root,p.path FROM pairs p
+            "INSERT OR IGNORE INTO completed_files(root,path,size)
+             SELECT p.root,p.path,json_extract(p.a,'$.size') FROM pairs p
              WHERE p.root=? AND p.parent=? AND p.a=p.base AND p.b IS NOT NULL
                AND json_extract(p.a,'$.dir')=0
                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.root=p.root
@@ -475,10 +475,11 @@ fn check(app: &App, j: &Job) -> Result<()> {
         }
         match decision {
             None => {
-                if a.as_ref().is_some_and(|entry| !entry.dir) {
+                if let Some(entry) = a.as_ref().filter(|entry| !entry.dir) {
                     tx.execute(
-                        "INSERT OR IGNORE INTO completed_files(root,path) VALUES(?,?)",
-                        (&j.root, &path),
+                        "INSERT INTO completed_files(root,path,size) VALUES(?,?,?)
+                         ON CONFLICT(root,path) DO UPDATE SET size=excluded.size WHERE size!=excluded.size",
+                        (&j.root, &path, entry.size),
                     )?;
                 } else {
                     tx.execute(
@@ -542,6 +543,10 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
     .context("Missing resume offset")?;
     ensure!(start <= entry.size, "Invalid staged length");
     let db = app.db()?;
+    db.execute(
+        "UPDATE jobs SET bytes=?1 WHERE id=?2 AND bytes!=?1",
+        (start, &j.id),
+    )?;
     let mut chunks = stream::iter((start..entry.size).step_by(CHUNK))
         .map(|offset| async move {
             app.checkpoint(&j.root)?;
@@ -573,6 +578,11 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
             tokio::task::spawn_blocking(move || files::append(&path, &id, offset, &bytes))
                 .await??;
         }
+        app.counts.lock().unwrap().record_transfer(
+            &j.root,
+            end - offset,
+            std::time::Instant::now(),
+        );
         db.execute("UPDATE jobs SET bytes=? WHERE id=?", (end, &j.id))?;
         app.progress(&j.root);
         tokio::task::yield_now().await;

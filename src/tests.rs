@@ -128,6 +128,50 @@ fn paused_root_skips_all_queues_and_retains_conflicts_and_dirty_events() -> Resu
 }
 
 #[test]
+fn upgrade_backfills_confirmed_and_in_flight_bytes_only_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Connection::open(dir.path().join("state.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE completed_files(root TEXT,path TEXT,PRIMARY KEY(root,path));
+         CREATE TABLE pairs(root TEXT,path TEXT,parent TEXT,a TEXT,b TEXT,base TEXT,PRIMARY KEY(root,path));
+         CREATE TABLE jobs(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,root TEXT,kind TEXT,path TEXT,
+             body TEXT,status TEXT,bytes INTEGER DEFAULT 0,error TEXT DEFAULT '',again INTEGER DEFAULT 0,
+             UNIQUE(root,kind,path));
+         INSERT INTO completed_files VALUES('r','done');
+         INSERT INTO pairs VALUES('r','done','',json_object('size',42,'dir',0),NULL,NULL);"
+    )?;
+    let body = json!({"action":"create","versions":[null,file("incoming")],"source":1});
+    enqueue(&db, "r", "sync", "new", &body)?;
+    db.execute("UPDATE jobs SET bytes=7", [])?;
+    drop(db);
+    for _ in 0..2 {
+        let app = App::open(dir.path().to_owned())?;
+        let db = app.db()?;
+        let result: (u64, u64, u64) = db.query_row(
+            "SELECT completed,queued,staged FROM sync_bytes WHERE root='r'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(result, (42, 10, 7));
+    }
+    Ok(())
+}
+
+#[test]
+fn speed_is_a_per_folder_sliding_window() {
+    let mut p = progress::Progress::default();
+    let start = std::time::Instant::now();
+    p.record_transfer("a", 1_000_000, start);
+    p.record_transfer("b", 10_000_000, start);
+    p.record_transfer("a", 1_500_000, start + Duration::from_secs(1));
+    let (rate, expiry) = p.rate("a", start + Duration::from_millis(2499));
+    assert_eq!(rate, 1_000_000.);
+    assert_eq!(expiry, Some(start + Duration::from_millis(2500)));
+    assert_eq!(p.rate("a", start + Duration::from_millis(2500)).0, 600_000.);
+    assert_eq!(p.rate("a", start + Duration::from_millis(3500)), (0., None));
+}
+
+#[test]
 fn file_progress_is_unique_and_resets_only_for_due_roots() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = App::open(dir.path().to_owned())?;
@@ -150,15 +194,32 @@ fn file_progress_is_unique_and_resets_only_for_due_roots() -> Result<()> {
     engine::schedule(&app, true)?;
     let mut db = app.db()?;
     let body = json!({"versions":[file("a"),null],"source":0,"action":"create"});
+    let totals = |db: &Connection, root: &str| {
+        db.query_row(
+            "SELECT completed,queued,staged FROM sync_bytes WHERE root=?",
+            [root],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u64>(2)?,
+                ))
+            },
+        )
+    };
     for root in ["first", "second"] {
         for path in ["one", "two", "one"] {
             enqueue(&db, root, "sync", path, &body)?;
             assert_eq!(file_counts(&db, root)?.1, 1);
             let job = claim(&mut db, "sync")?.unwrap();
             assert_eq!(file_counts(&db, root)?.1, 1);
+            db.execute("UPDATE jobs SET bytes=4 WHERE id=?", [&job.id])?;
+            let (_, queued, staged) = totals(&db, root)?;
+            assert_eq!((queued, staged), (10, 4));
             finish(&mut db, &job)?;
         }
         assert_eq!(file_counts(&db, root)?, (2, 0));
+        assert_eq!(totals(&db, root)?, (20, 0, 0));
     }
     enqueue(&db, "second", "conflicts", "one", &body)?;
     enqueue(
@@ -175,6 +236,8 @@ fn file_progress_is_unique_and_resets_only_for_due_roots() -> Result<()> {
     engine::schedule(&app, false)?;
     assert_eq!(file_counts(&db, "first")?, (0, 0));
     assert_eq!(file_counts(&db, "second")?, (1, 0));
+    assert_eq!(totals(&db, "first")?, (0, 0, 0));
+    assert_eq!(totals(&db, "second")?, (10, 0, 0));
     Ok(())
 }
 

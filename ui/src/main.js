@@ -37,6 +37,10 @@ function update(node, html) {
       const old = parent.childNodes[i]
       if (!old) return parent.append(child)
       if (old.isEqualNode(child)) return
+      // Changing the highlighted row must not disconnect its decoded thumbnail.
+      if (old.classList?.contains('conflict-row') && child.classList?.contains('conflict-row')) {
+        old.className = child.className
+      }
       if (old.nodeName !== child.nodeName || old.nodeType !== Node.ELEMENT_NODE ||
           old.getAttributeNames().length !== child.getAttributeNames().length ||
           old.getAttributeNames().some(a => old.getAttribute(a) !== child.getAttribute(a))) {
