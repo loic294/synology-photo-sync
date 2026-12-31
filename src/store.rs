@@ -53,6 +53,7 @@ impl Config {
 #[derive(Clone)]
 pub struct App(pub Arc<Inner>);
 pub struct Inner {
+    pub uploads: Mutex<network::Uploads>,
     pub counts: Mutex<progress::Progress>,
     pub data: PathBuf,
     pub events: broadcast::Sender<String>,
@@ -152,6 +153,7 @@ impl App {
             put(&db, "diagnostics", &key)?;
         }
         let app = Self(Arc::new(Inner {
+            uploads: Default::default(),
             counts: Default::default(),
             data,
             events: broadcast::channel(512).0,
@@ -197,6 +199,9 @@ impl App {
         put(&tx, "config", &serde_json::to_string(&c)?)?;
         tx.commit()?;
         *self.config.lock().unwrap() = c;
+        if paused {
+            self.uploads.lock().unwrap().discard_root(id);
+        }
         self.signal(id);
         if !paused {
             self.signal("schedule");
@@ -304,6 +309,7 @@ pub fn enqueue(db: &Connection, root: &str, kind: &str, path: &str, body: &Value
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: String,
+    pub bytes: u64,
     pub root: String,
     pub kind: String,
     pub path: String,
@@ -341,7 +347,7 @@ pub fn claim(db: &mut Connection, kind: &str) -> Result<Option<Job>> {
         }
     }
     let mut q =
-        tx.prepare("SELECT id,root,path,body FROM runnable_jobs WHERE kind=? ORDER BY seq")?;
+        tx.prepare("SELECT id,root,path,body,bytes FROM runnable_jobs WHERE kind=? ORDER BY seq")?;
     let mut rows = q.query([kind])?;
     let mut next = None;
     while let Some(r) = rows.next()? {
@@ -351,6 +357,7 @@ pub fn claim(db: &mut Connection, kind: &str) -> Result<Option<Job>> {
             kind: kind.into(),
             path: r.get(2)?,
             body: serde_json::from_str(&r.get::<_, String>(3)?)?,
+            bytes: r.get(4)?,
         };
         if busy.iter().any(|(root, p)| {
             root == &j.root

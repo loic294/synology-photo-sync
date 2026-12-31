@@ -1,4 +1,5 @@
 use super::*;
+use axum::body::Bytes;
 use axum::{
     extract::ws::{Message, WebSocket},
     http::HeaderMap,
@@ -101,14 +102,109 @@ async fn client(app: &App, p: &Peer) -> Result<reqwest::Client> {
 }
 pub const IO_TIMING: &str = "x-twinsync-io-us";
 
+pub const BATCH_CHUNKS: usize = 4;
+
+#[derive(Debug)]
+pub struct BatchInterrupted;
+impl std::fmt::Display for BatchInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Upload batch interrupted; retrying from durable checkpoint")
+    }
+}
+impl std::error::Error for BatchInterrupted {}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Batch {
+    pub batch: String,
+    pub first: u64,
+    pub count: usize,
+}
+
+struct Pending {
+    root: String,
+    batch: Batch,
+    parts: Vec<Bytes>,
+    updated: std::time::Instant,
+}
+
+#[derive(Default)]
+pub struct Uploads(std::collections::HashMap<String, Pending>);
+
+impl Uploads {
+    pub fn discard_root(&mut self, root: &str) {
+        self.0.retain(|_, pending| pending.root != root);
+    }
+
+    pub fn reset(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    // Only the request completing the group writes the ordered prefix to disk.
+    pub fn receive(
+        &mut self,
+        root: &str,
+        id: &str,
+        batch: Batch,
+        offset: u64,
+        data: Bytes,
+    ) -> Result<Option<Vec<Bytes>>> {
+        uuid::Uuid::parse_str(id)?;
+        uuid::Uuid::parse_str(&batch.batch)?;
+        let delta = offset
+            .checked_sub(batch.first)
+            .context("Invalid batch offset")?;
+        let index = delta / engine::CHUNK as u64;
+        ensure!(
+            (2..=BATCH_CHUNKS).contains(&batch.count)
+                && delta.is_multiple_of(engine::CHUNK as u64)
+                && index < batch.count as u64
+                && !data.is_empty()
+                && data.len() <= engine::CHUNK
+                && (index + 1 == batch.count as u64 || data.len() == engine::CHUNK),
+            "Invalid batch chunk"
+        );
+        self.0
+            .retain(|_, p| p.updated.elapsed() < Duration::from_secs(600));
+        ensure!(
+            self.0.len() < 10 || self.0.contains_key(id),
+            BatchInterrupted
+        );
+        let pending = self.0.entry(id.to_owned()).or_insert_with(|| Pending {
+            root: root.to_owned(),
+            parts: vec![Bytes::new(); batch.count],
+            batch: batch.clone(),
+            updated: std::time::Instant::now(),
+        });
+        ensure!(
+            pending.root == root && pending.batch == batch,
+            BatchInterrupted
+        );
+        let part = &mut pending.parts[index as usize];
+        ensure!(part.is_empty(), "Duplicate batch chunk");
+        *part = data;
+        pending.updated = std::time::Instant::now();
+        if pending.parts.iter().any(Bytes::is_empty) {
+            return Ok(None);
+        }
+        Ok(self.0.remove(id).map(|p| p.parts))
+    }
+}
+
+pub struct ChunkResponse {
+    pub data: Bytes,
+    pub io: Option<(Duration, Duration)>,
+    pub durable: bool,
+}
+
 pub async fn chunk(
     app: &App,
     root: &str,
     id: &str,
     offset: u64,
     entry: Option<&Entry>,
-    bytes: Option<axum::body::Bytes>,
-) -> Result<(axum::body::Bytes, Option<(Duration, Duration)>)> {
+    bytes: Option<Bytes>,
+    batch: Option<&Batch>,
+) -> Result<ChunkResponse> {
     let c = app.config()?;
     let p = c.peer.as_ref().context("Not paired")?;
     let port = address(&p.address)?.1;
@@ -119,11 +215,18 @@ pub async fn chunk(
         .query(&[("root", root), ("id", id)])
         .query(&[("offset", offset), ("epoch", c.epoch)]);
     if let Some(data) = bytes {
+        if let Some(batch) = batch {
+            req = req.query(batch);
+        }
         req = req.body(data)
     } else {
         req = req.json(entry.context("No file requested")?)
     }
     let r = req.send().await?;
+    ensure!(
+        r.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        BatchInterrupted
+    );
     ensure!(r.status() != reqwest::StatusCode::CONFLICT, FolderPaused);
     ensure!(
         r.status().is_success(),
@@ -137,7 +240,12 @@ pub async fn chunk(
         let flush = Duration::from_micros(flush.parse().ok()?);
         Some((io.checked_sub(flush)?, flush))
     });
-    Ok((r.bytes().await?, timing))
+    let durable = r.status() == reqwest::StatusCode::OK;
+    Ok(ChunkResponse {
+        data: r.bytes().await?,
+        io: timing,
+        durable,
+    })
 }
 pub fn bearer(h: &HeaderMap) -> Option<&str> {
     h.get("authorization")?

@@ -10,14 +10,61 @@ pub struct Count {
 
 #[derive(Default)]
 pub struct Progress {
+    pub received: HashMap<String, u64>,
     jobs: HashMap<String, [Option<Count>; 2]>,
     viewers: HashMap<String, BTreeSet<String>>,
     transfers: HashMap<String, VecDeque<(Instant, u64)>>,
+    throughput: HashMap<String, Throughput>,
+}
+
+struct Throughput {
+    start: Instant,
+    last: Instant,
+    bytes: u64,
+    chunks: usize,
+    batches: usize,
 }
 
 const WINDOW: Duration = Duration::from_secs(5);
 
 impl Progress {
+    // Use one wall clock for all concurrent files; summing per-file rates is misleading.
+    pub fn checkpoint(&mut self, root: &str, started: Instant, bytes: u64, chunks: usize) {
+        let window = Duration::from_secs(30);
+        let empty = |start| Throughput {
+            start,
+            last: start,
+            bytes: 0,
+            chunks: 0,
+            batches: 0,
+        };
+        let sample = self
+            .throughput
+            .entry(root.to_owned())
+            .or_insert_with(|| empty(started));
+        if started.saturating_duration_since(sample.last) >= window {
+            *sample = empty(started);
+        }
+        sample.bytes += bytes;
+        sample.chunks += chunks;
+        sample.batches += 1;
+        let now = Instant::now();
+        sample.last = now;
+        let elapsed = now.duration_since(sample.start);
+        if elapsed >= window {
+            info!(
+                root,
+                bytes = sample.bytes,
+                chunks = sample.chunks,
+                batches = sample.batches,
+                elapsed_ms = elapsed.as_millis() as u64,
+                mbps = sample.bytes as f64 * 8.0 / elapsed.as_micros() as f64,
+                "Transfer throughput"
+            );
+            *sample = empty(now);
+        }
+    }
+
     pub fn record_transfer(&mut self, root: &str, bytes: u64, now: Instant) {
         let samples = self.transfers.entry(root.to_owned()).or_default();
         while samples

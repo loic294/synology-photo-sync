@@ -170,13 +170,19 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
     uuid::Uuid::parse_str(job)?;
     match op {
         "resume" => {
-            if db
+            let offset = if db
                 .prepare("SELECT 1 FROM receipts WHERE id=?")?
                 .exists([job])?
             {
-                return Ok(v["size"].clone());
+                v["size"].clone()
+            } else {
+                json!(files::resume(root, job, v["checkpoint"].as_u64())?)
+            };
+            if v["batch"] == true {
+                app.uploads.lock().unwrap().reset(job);
+                return Ok(json!({"offset":offset, "batch":network::BATCH_CHUNKS}));
             }
-            return Ok(json!(files::resume(root, job)?));
+            return Ok(offset);
         }
         "restore" => {
             files::restore(root, job)?;
@@ -536,6 +542,9 @@ fn check(app: &App, j: &Job) -> Result<()> {
 #[derive(Default)]
 struct TransferTiming {
     push: bool,
+    width: usize,
+    batches: u64,
+    copy: Duration,
     resume: Duration,
     read: Duration,
     http: Duration,
@@ -558,88 +567,134 @@ async fn copy_bytes(
     timing.push = source == c.side;
     let root = &c.root(&j.root)?.paths[c.side];
     let resume = Instant::now();
-    let start = call(
+    let response = call(
         app,
         1 - source,
-        json!({"op":"resume","root":j.root,"id":j.id,"size":entry.size}),
+        json!({"op":"resume","root":j.root,"id":j.id,"size":entry.size,"batch":true,"checkpoint":j.bytes}),
     )
-    .await?
-    .as_u64()
-    .context("Missing resume offset")?;
+    .await?;
+    // A numeric response is a pre-batching receiver: preserve its ordered protocol.
+    let start = response
+        .as_u64()
+        .or_else(|| response["offset"].as_u64())
+        .context("Missing resume offset")?;
+    timing.width = if response["batch"] == network::BATCH_CHUNKS {
+        network::BATCH_CHUNKS
+    } else {
+        1
+    };
     timing.resume = resume.elapsed();
     ensure!(start <= entry.size, "Invalid staged length");
-    let db = app.db()?;
-    db.execute(
-        "UPDATE jobs SET bytes=?1 WHERE id=?2 AND bytes!=?1",
-        (start, &j.id),
-    )?;
-    let mut chunks = stream::iter((start..entry.size).step_by(CHUNK))
-        .map(|offset| async move {
-            app.checkpoint(&j.root)?;
-            let (bytes, read, http) = if source == c.side {
-                let path = root.clone();
-                let e = entry.clone();
-                let (bytes, elapsed) = tokio::task::spawn_blocking(move || {
+    let mut db = app.db()?;
+    if start != j.bytes {
+        db.execute("UPDATE jobs SET bytes=? WHERE id=?", (start, &j.id))?;
+    }
+    let copy = Instant::now();
+    let mut first = start;
+    while first < entry.size {
+        let batch_started = Instant::now();
+        let end = entry
+            .size
+            .min(first.saturating_add((timing.width * CHUNK) as u64));
+        let count = (end - first).div_ceil(CHUNK as u64) as usize;
+        let batch = (source == c.side && count > 1).then(|| network::Batch {
+            batch: uid(),
+            first,
+            count,
+        });
+        let batch = batch.as_ref();
+        let mut chunks = stream::iter((first..end).step_by(CHUNK))
+            .map(|offset| async move {
+                app.checkpoint(&j.root)?;
+                let (reply, read, http) = if source == c.side {
+                    let path = root.clone();
+                    let e = entry.clone();
+                    let (bytes, elapsed) = tokio::task::spawn_blocking(move || {
+                        let started = Instant::now();
+                        let data = files::read(&path, &e, offset, CHUNK);
+                        (data, started.elapsed())
+                    })
+                    .await?;
+                    let data = bytes?;
+                    app.checkpoint(&j.root)?;
                     let started = Instant::now();
-                    let data = files::read(&path, &e, offset, CHUNK);
-                    (data, started.elapsed())
-                })
-                .await?;
-                (bytes?.into(), Some(elapsed), Duration::ZERO)
+                    let reply =
+                        network::chunk(app, &j.root, &j.id, offset, None, Some(data.into()), batch)
+                            .await?;
+                    (reply, Some(elapsed), started.elapsed())
+                } else {
+                    let started = Instant::now();
+                    let reply =
+                        network::chunk(app, &j.root, &j.id, offset, Some(entry), None, None)
+                            .await?;
+                    ensure!(
+                        reply.data.len() as u64 == (entry.size - offset).min(CHUNK as u64),
+                        "Incomplete source chunk"
+                    );
+                    let read = reply.io.map(|(read, _)| read);
+                    (reply, read, started.elapsed())
+                };
+                Ok::<_, anyhow::Error>((offset, reply, read, http))
+            })
+            .buffer_unordered(count);
+        let mut parts = vec![axum::body::Bytes::new(); count];
+        let mut durable = 0;
+        while let Some(chunk) = chunks.next().await {
+            let (offset, reply, read, http) = chunk?;
+            timing.read = timing.read.saturating_add(read.unwrap_or_default());
+            timing.http += http;
+            if timing.push {
+                durable += usize::from(reply.durable);
+                if let Some((write, flush)) = reply.io {
+                    timing.write = timing.write.saturating_add(write);
+                    timing.flush = timing.flush.saturating_add(flush);
+                }
             } else {
-                let started = Instant::now();
-                let (data, io) =
-                    network::chunk(app, &j.root, &j.id, offset, Some(entry), None).await?;
-                (data, io.map(|(read, _)| read), started.elapsed())
-            };
-            ensure!(
-                bytes.len() as u64 == (entry.size - offset).min(CHUNK as u64),
-                "Incomplete source chunk"
-            );
-            Ok::<_, anyhow::Error>((offset, bytes, read, http))
-        })
-        .buffered(3);
-    while let Some(chunk) = chunks.next().await {
-        let (offset, bytes, read, http) = chunk?;
-        timing.read = timing.read.saturating_add(read.unwrap_or_default());
-        timing.http += http;
-        app.checkpoint(&j.root)?;
-        let end = offset + bytes.len() as u64;
-        let io = if source == c.side {
-            let started = Instant::now();
-            let (_, io) = network::chunk(app, &j.root, &j.id, offset, None, Some(bytes)).await?;
-            timing.http += started.elapsed();
-            io
+                parts[((offset - first) / CHUNK as u64) as usize] = reply.data;
+            }
+            timing.missing_peer_samples += u64::from(reply.io.is_none());
+            let length = (entry.size - offset).min(CHUNK as u64);
+            timing.bytes += length;
+            timing.chunks += 1;
+            {
+                let mut progress = app.counts.lock().unwrap();
+                progress.received.insert(j.id.clone(), start + timing.bytes);
+                progress.record_transfer(&j.root, length, Instant::now());
+            }
+            app.progress(&j.root);
+        }
+        if timing.push {
+            ensure!(durable != 0, network::BatchInterrupted);
+            ensure!(durable == 1, "Duplicate durable batch receipt");
         } else {
+            app.checkpoint(&j.root)?;
             let path = root.clone();
             let id = j.id.clone();
-            Some(
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let started = Instant::now();
-                    let flush = files::append(&path, &id, offset, &bytes)?;
-                    Ok((started.elapsed() - flush, flush))
-                })
-                .await??,
-            )
-        };
-        if let Some((write, flush)) = io {
-            timing.write = timing.write.saturating_add(write);
-            timing.flush = timing.flush.saturating_add(flush);
+            let (write, flush) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let started = Instant::now();
+                let flush = files::append_batch(&path, &id, first, &parts)?;
+                Ok((started.elapsed() - flush, flush))
+            })
+            .await??;
+            timing.write += write;
+            timing.flush += flush;
         }
-        timing.missing_peer_samples += u64::from(read.is_none() || io.is_none());
-        timing.bytes += end - offset;
-        timing.chunks += 1;
-        app.counts.lock().unwrap().record_transfer(
-            &j.root,
-            end - offset,
-            std::time::Instant::now(),
-        );
         let checkpoint = Instant::now();
-        db.execute("UPDATE jobs SET bytes=? WHERE id=?", (end, &j.id))?;
+        let id = j.id.clone();
+        db = tokio::task::spawn_blocking(move || -> Result<_> {
+            db.execute("UPDATE jobs SET bytes=? WHERE id=?", (end, id))?;
+            Ok(db)
+        })
+        .await??;
         timing.checkpoint += checkpoint.elapsed();
-        app.progress(&j.root);
-        tokio::task::yield_now().await;
+        timing.batches += 1;
+        app.counts
+            .lock()
+            .unwrap()
+            .checkpoint(&j.root, batch_started, end - first, count);
+        first = end;
     }
+    timing.copy = copy.elapsed();
     Ok(())
 }
 async fn transfer(
@@ -679,7 +734,9 @@ async fn transfer(
         let mut wait = Duration::ZERO;
         let _confirmation;
         if !entry.dir {
-            copy_bytes(app, j, source, entry, &mut timing).await?;
+            let copied = copy_bytes(app, j, source, entry, &mut timing).await;
+            app.counts.lock().unwrap().received.remove(&j.id);
+            copied?;
             let queued = Instant::now();
             // Keep the job running (and its paths reserved) until the receipt is verified.
             _confirmation = confirmations.acquire().await?;
@@ -699,6 +756,10 @@ async fn transfer(
                 direction = if timing.push { "push" } else { "pull" },
                 bytes = timing.bytes,
                 chunks = timing.chunks,
+                batch_limit = timing.width,
+                batches = timing.batches,
+                copy_us = timing.copy.as_micros() as u64,
+                copy_mbps = timing.bytes as f64 * 8.0 / timing.copy.as_micros().max(1) as f64,
                 elapsed_us = started.elapsed().as_micros() as u64,
                 resume_us = timing.resume.as_micros() as u64,
                 read_us = timing.read.as_micros() as u64,
@@ -889,6 +950,7 @@ async fn process(
         Err(e) => {
             warn!(root = j.root, queue = kind, id = j.id, "Job failed: {e:#}");
             if !app.connected()
+                || e.is::<network::BatchInterrupted>()
                 || e.downcast_ref::<reqwest::Error>().is_some()
                 || e.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
                     matches!(

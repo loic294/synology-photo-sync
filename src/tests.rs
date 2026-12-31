@@ -269,6 +269,37 @@ fn upgrade_backfills_confirmed_and_in_flight_bytes_only_once() -> Result<()> {
 }
 
 #[test]
+fn uploads_reassemble_in_order_and_discard_interrupted_groups() -> Result<()> {
+    use axum::body::Bytes;
+    let mut uploads = network::Uploads::default();
+    let id = uid();
+    let batch = network::Batch {
+        batch: uid(),
+        first: 7,
+        count: 2,
+    };
+    let last = 7 + engine::CHUNK as u64;
+    let tail = Bytes::from_static(b"tail");
+    assert!(uploads
+        .receive("r", &id, batch.clone(), last, tail.clone())?
+        .is_none());
+    assert!(uploads
+        .receive("r", &id, batch.clone(), last, tail.clone())
+        .is_err());
+    assert!(uploads
+        .receive("r", &id, batch.clone(), 8, tail.clone())
+        .is_err());
+    uploads.reset(&id);
+    assert!(uploads
+        .receive("r", &id, batch.clone(), last, tail.clone())?
+        .is_none());
+    let head = Bytes::from(vec![3; engine::CHUNK]);
+    let parts = uploads.receive("r", &id, batch, 7, head.clone())?.unwrap();
+    assert_eq!(parts, [head, tail]);
+    Ok(())
+}
+
+#[test]
 fn speed_is_a_per_folder_sliding_window() {
     let mut p = progress::Progress::default();
     let start = std::time::Instant::now();

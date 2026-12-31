@@ -74,7 +74,12 @@ operations. Each file has its own progress bar and shows the source → destinat
 instance names beside its status.
 
 Up to five files can transfer while up to five others await destination
-verification. A full byte bar means the bytes have arrived, not that the file
+verification. For each file TwinSync transfers up to four 4 MiB chunks
+concurrently, writes them in offset order, then flushes the batch once before
+saving the offset in SQLite. The UI shows received bytes, including data still
+in memory. After interruption the unconfirmed batch (at most 16 MiB per file)
+can be retransmitted. Uploads to older receivers use one chunk at a time.
+A full byte bar means the bytes have arrived, not that the file
 is complete. TwinSync waits for a matching hash receipt before counting it
 as completed or starting another operation on an overlapping path.
 
@@ -82,7 +87,7 @@ as completed or starting another operation on an overlapping path.
 
 On the coordinator, select the folder and choose **Pause** beside **Scan now**.
 Both NAS stop processing that folder's queues at safe boundaries. An in-flight
-chunk or atomic file operation may finish. Changes are still recorded, but no
+batch or atomic file operation may finish. Changes are still recorded, but no
 new jobs run for that folder. Other folders continue normally. **Restart**
 resumes the saved queue and staged transfers without resetting progress or
 resolving conflicts. The pause survives package restarts and coordinator
@@ -135,6 +140,15 @@ coordinator; `pull` receives there. Times ending in `_us` are microseconds.
 `bytes` and `chunks` count only data copied in this attempt, excluding resumed
 bytes. `elapsed_us` measures wall time through the commit response.
 
+- **Transfer throughput** on the coordinator reports aggregate `mbps` per folder
+  at the first durable checkpoint after 30 seconds. Compare several consecutive
+  windows under similar load. A gap of 30 seconds without a batch in progress
+  resets the sample.
+- `batch_limit` is the negotiated maximum chunks per batch. `batches` counts
+  completed data flushes and corresponding SQLite checkpoints. Compare it
+  with `chunks` to see the savings. `copy_us` and `copy_mbps` measure a single
+  file's copy phase including checkpoints, not setup or final verification.
+  Do not add rates from concurrent files.
 - `resume_us` checks the staged offset. `read_us`, `write_us` and `flush_us`
   total source reads, destination writes and chunk disk flushes. `checkpoint_us`
   tracks saving progress in SQLite.

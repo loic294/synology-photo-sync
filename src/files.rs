@@ -468,23 +468,49 @@ impl Operation {
     }
 }
 
-pub fn resume(root: &Path, id: &str) -> Result<u64> {
+pub fn resume(root: &Path, id: &str, checkpoint: Option<u64>) -> Result<u64> {
     let op = Operation::new(root, id)?;
     if let Some(j) = op.load()? {
         return Ok(j.incoming.context("not a transfer")?.1.size);
     }
-    match op.data.existing()? {
-        Some(f) => Ok(f.metadata()?.len()),
-        None => Ok(0),
+    let Some(file) = op.data.existing()? else {
+        return Ok(0);
+    };
+    let meta = file.metadata()?;
+    // A crash can leave a partially written batch past the last durable receipt.
+    // Never trim a journaled replacement or a file linked outside staging.
+    if let Some(saved) = checkpoint.filter(|&saved| saved < meta.len()) {
+        let stage = op.data.open(libc::O_WRONLY)?;
+        let current = stage.metadata()?;
+        ensure!(
+            current.is_file()
+                && current.nlink() == 1
+                && current.uid() == unsafe { libc::geteuid() }
+                && identity(&current) == identity(&meta),
+            "Invalid partial batch"
+        );
+        stage.set_len(saved)?;
+        return Ok(saved);
     }
+    Ok(meta.len())
 }
 
 pub fn append(root: &Path, id: &str, offset: u64, data: &[u8]) -> Result<Duration> {
-    ensure!(data.len() <= MAX_CHUNK, "chunk too large");
+    append_batch(root, id, offset, &[data])
+}
+
+pub fn append_batch(
+    root: &Path,
+    id: &str,
+    offset: u64,
+    parts: &[impl AsRef<[u8]>],
+) -> Result<Duration> {
+    let size = parts.iter().map(|part| part.as_ref().len()).sum::<usize>();
+    ensure!(size <= MAX_CHUNK, "batch too large");
     let op = Operation::new(root, id)?;
     if let Some(j) = op.load()? {
         ensure!(
-            offset == 0 && data.is_empty() && j.incoming.is_some_and(|(_, new)| new.size == 0),
+            offset == 0 && size == 0 && j.incoming.is_some_and(|(_, new)| new.size == 0),
             "operation already journaled"
         );
         return Ok(Duration::ZERO);
@@ -497,7 +523,9 @@ pub fn append(root: &Path, id: &str, offset: u64, data: &[u8]) -> Result<Duratio
         m.is_file() && m.nlink() == 1 && m.len() == offset,
         "invalid stage or offset"
     );
-    file.write_all(data)?;
+    for part in parts {
+        file.write_all(part.as_ref())?;
+    }
     let flush = Instant::now();
     file.sync_data()?;
     Ok(flush.elapsed())
@@ -669,6 +697,21 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_batch_replays_only_unconfirmed_bytes() -> Result<()> {
+        let tmp = tempfile::tempdir_in(".")?;
+        let root = tmp.path();
+        let op = id();
+        append_batch(root, &op, 0, &[b"ab", b"cd"])?;
+        append(root, &op, 4, b"partial")?;
+        assert_eq!(resume(root, &op, Some(4))?, 4);
+        append_batch(root, &op, 4, &[b"ef", b"gh"])?;
+        let entry = file("photo", b"abcdefgh");
+        assert_eq!(commit(root, &op, &entry, None)?, entry.hash);
+        assert_eq!(fs::read(root.join("photo"))?, b"abcdefgh");
+        Ok(())
+    }
+
+    #[test]
     fn resumed_replacement_and_recovery_do_not_clobber_edits() -> Result<()> {
         let tmp = tempfile::tempdir_in(".")?;
         let root = tmp.path();
@@ -679,7 +722,7 @@ mod tests {
         append(root, &op, 0, b"edi")?;
         assert!(append(root, &op, 0, b"edi").is_err());
         assert!(commit(root, &op, &new, Some(&old)).is_err());
-        append(root, &op, resume(root, &op)?, b"ted")?;
+        append(root, &op, resume(root, &op, None)?, b"ted")?;
         fs::write(root.join("photo"), b"bad")?;
         assert!(commit(root, &op, &new, Some(&old)).is_err());
         assert_eq!(fs::read(root.join("photo"))?, b"bad");
@@ -710,7 +753,7 @@ mod tests {
         let empty = file("a", b"");
         fs::write(root.join("a"), b"x")?;
         for _ in 0..2 {
-            append(root, &op, resume(root, &op)?, b"")?;
+            append(root, &op, resume(root, &op, None)?, b"")?;
             assert_eq!(commit(root, &op, &empty, Some(&old))?, empty.hash);
         }
         assert_eq!(trash(root)?[0]["size"], 1);
@@ -772,7 +815,7 @@ mod tests {
         fs::set_permissions(&store_path, fs::Permissions::from_mode(0o777))?;
         let op = id();
         let entry = file("photo.jpg", b"photo");
-        assert_eq!(resume(root, &op)?, 0);
+        assert_eq!(resume(root, &op, None)?, 0);
         append(root, &op, 0, b"photo")?;
         assert_eq!(commit(root, &op, &entry, None)?, entry.hash);
         let removal = id();
@@ -802,7 +845,7 @@ mod tests {
         ] {
             assert!(read(root, &file(path, b"data"), 0, 4).is_err());
         }
-        assert!(resume(root, "../a").is_err());
+        assert!(resume(root, "../a", None).is_err());
         let old = file("a", b"data");
         let new = file("a", b"good");
         symlink(".", root.join(STORE))?;

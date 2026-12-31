@@ -239,7 +239,7 @@ def exercise(a, b):
     os.link(a.share / "identical", b.share / "identical")
     (a.share / "album").mkdir()
     (a.share / "album/empty").mkdir()
-    payload = os.urandom(9_500_000)
+    payload = os.urandom(25_500_000)
     (a.share / "album/file.bin").write_bytes(payload)
     (b.share / "other.txt").write_text("peer")
     a.action("root", local=str(a.share), remote=str(b.share), hours=24)
@@ -252,10 +252,12 @@ def exercise(a, b):
     assert (status["done"],status["syncing"],status["conflicts"]) == (3,0,1),status
     def logs(node):
         return "\n".join(p.read_text() for p in (node.data / "logs").glob("sync.*"))
-    for direction, receiver, size, chunks in [("push", b, len(payload), 3), ("pull", a, 4, 1)]:
+    for direction, receiver, size, chunks in [("push", b, len(payload), 7), ("pull", a, 4, 1)]:
         line = next(line for line in logs(a).splitlines()
                     if "Transfer timing" in line and f'direction="{direction}"' in line)
         assert f"bytes={size} chunks={chunks} " in line and "missing_peer_samples=0" in line, line
+        assert f"batch_limit=4 batches={(chunks+3)//4} " in line, line
+        assert float(re.search(r"copy_mbps=([0-9.e+-]+)", line).group(1)) > 0
         for field in ("read_us", "http_us", "write_us", "flush_us", "commit_us"):
             assert re.search(rf"\b{field}=\d+", line), line
         job = re.search(r'job="[^"]+"', line).group()

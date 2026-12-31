@@ -95,6 +95,8 @@ fn response(r: Result<Value>) -> Response {
         Err(e) => {
             let code = if e.is::<FolderPaused>() {
                 StatusCode::CONFLICT
+            } else if e.is::<network::BatchInterrupted>() {
+                StatusCode::SERVICE_UNAVAILABLE
             } else if e.to_string() == "Unauthorized" {
                 StatusCode::UNAUTHORIZED
             } else {
@@ -335,6 +337,9 @@ struct Range {
     id: String,
     offset: u64,
     epoch: u64,
+    batch: Option<String>,
+    first: Option<u64>,
+    count: Option<usize>,
 }
 async fn chunk(
     State(a): State<App>,
@@ -354,6 +359,26 @@ async fn chunk(
         let read = h
             .get("content-type")
             .is_some_and(|v| v == "application/json");
+        let batch = if let Some(batch) = q.batch {
+            ensure!(!read, "Unexpected read batch");
+            let first = q.first.context("Missing batch offset")?;
+            let spec = network::Batch {
+                batch,
+                first,
+                count: q.count.context("Missing batch size")?,
+            };
+            let parts =
+                a.uploads
+                    .lock()
+                    .unwrap()
+                    .receive(&q.root, &q.id, spec, q.offset, data.clone())?;
+            let Some(parts) = parts else {
+                return Ok((StatusCode::ACCEPTED, [(network::IO_TIMING, "0,0")]).into_response());
+            };
+            Some((first, parts))
+        } else {
+            None
+        };
         tokio::task::spawn_blocking(move || -> Result<_> {
             ensure!(root.canonicalize()? == root, "Root unavailable");
             let started = std::time::Instant::now();
@@ -365,18 +390,23 @@ async fn chunk(
                     engine::CHUNK,
                 )?;
                 (bytes, Duration::ZERO)
+            } else if let Some((first, parts)) = batch {
+                (
+                    Vec::new(),
+                    files::append_batch(&root, &q.id, first, &parts)?,
+                )
             } else {
                 ensure!(data.len() <= engine::CHUNK, "Oversize chunk");
                 (Vec::new(), files::append(&root, &q.id, q.offset, &data)?)
             };
             let timing = format!("{},{}", started.elapsed().as_micros(), flush.as_micros());
-            Ok(([(network::IO_TIMING, timing)], bytes))
+            Ok(([(network::IO_TIMING, timing)], bytes).into_response())
         })
         .await?
     }
     .await;
     match result {
-        Ok(data) => data.into_response(),
+        Ok(data) => data,
         Err(e) => response(Err(e)),
     }
 }
@@ -793,7 +823,9 @@ fn items(a: &App, side: usize, q: View) -> Result<Value> {
             json!({"total":all.len(),"items":all.into_iter().skip(q.offset).take(limit).collect::<Vec<_>>()}),
         );
     }
-    let db = a.db()?;
+    let mut connection = a.db()?;
+    let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let received = a.counts.lock().unwrap().received.clone();
     let total: i64 = db.query_row(
         "SELECT count(*) FROM jobs WHERE kind=?1 AND (?2='' OR root=?2)",
         (&q.queue, &root),
@@ -807,11 +839,14 @@ fn items(a: &App, side: usize, q: View) -> Result<Value> {
         let source = b["source"].as_u64().unwrap_or(0) as usize;
         let id: String = r.get(0)?;
         let count = a.counts.lock().unwrap().counts(&id);
+        let bytes = r
+            .get::<_, u64>(4)?
+            .max(received.get(&id).copied().unwrap_or_default());
         out.push(
             json!({"id":id,"root":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,
             "action":b["action"],"size":b["versions"][source]["size"].as_u64().unwrap_or(0),
             "sourceLocal":b["source"].as_u64().map(|s| s == side as u64),
-            "bytes":r.get::<_,i64>(4)?,"filesDone":count.done,"filesTotal":count.total,
+            "bytes":bytes,"filesDone":count.done,"filesTotal":count.total,
             "status":r.get::<_,String>(5)?,"error":r.get::<_,String>(6)?,
             "local":b["versions"][side],"remote":b["versions"][1-side]}),
         )
@@ -826,13 +861,24 @@ fn items(a: &App, side: usize, q: View) -> Result<Value> {
             )
             .optional()?
             .unwrap_or_default();
+        let mut active = db.prepare(
+            "SELECT id,bytes FROM jobs WHERE kind='sync' AND status='running' AND root=?",
+        )?;
+        let mut jobs = active.query([&root])?;
+        let mut buffered = 0;
+        while let Some(job) = jobs.next()? {
+            let id: String = job.get(0)?;
+            let saved: u64 = job.get(1)?;
+            if let Some(received) = received.get(&id) {
+                buffered += received.saturating_sub(saved);
+            }
+        }
         let (rate, _) = a
             .counts
             .lock()
             .unwrap()
             .rate(&root, std::time::Instant::now());
-        list["transfer"] =
-            json!({"done":completed+staged,"total":completed+queued,"bytesPerSecond":rate});
+        list["transfer"] = json!({"done":completed+staged+buffered,"total":completed+queued,"bytesPerSecond":rate});
     }
     Ok(list)
 }
