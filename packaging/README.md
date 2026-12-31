@@ -145,21 +145,13 @@ not just as root. From the mapped directory run:
 
 ```sh
 sudo -u TwinSync stat -c '%n uid=%u mode=%a device=%d' "$PWD" "$PWD/.twinsync"
-sudo -u TwinSync /usr/syno/bin/synoacltool -get "$PWD/.twinsync"
 ```
 
-Build `0.1.0-14` and later check DSM ACLs when group or other mode bits are set.
-The ACL must identify the TwinSync owner and grant it read, write and traverse
-access. From `0.1.0-18`, grants to other named users and groups are allowed
-when inherited (`level` greater than zero), including PhotoStation. A direct
-grant to another account or an `everyone` grant is still rejected. An inherited
-grant may expose staged files and recovery copies to that user or group.
-The check accepts the optional dashed separator after `Owner:`. For an ACL entry
-error, compare the line number in **Logs** on the receiver with the command
-output. TwinSync does not include account names or raw ACL entries in the log.
-If the tool fails or its output is ambiguous, the package stops the
-operation and reports why. Do not grant the package root access or recursively
-change the share's permissions.
+From `0.1.0-20`, shared permission modes and DSM ACL entries do not block
+staging. The package still needs actual filesystem access. `.twinsync` must
+be a real directory owned by the package account on the same filesystem as
+the mapped root. DSM share permissions may let others read or modify staged
+files and recovery copies. No permission changes are made by the upgrade.
 
 Back up both NAS independently. Stop both packages before taking consistent
 snapshots of each NAS's **own** entire private data directory and mapped shares,

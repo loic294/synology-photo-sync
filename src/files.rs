@@ -167,10 +167,6 @@ fn root_dir(root: &Path) -> Result<File> {
 }
 
 fn store(root: &Path) -> Result<File> {
-    checked_store(root, Path::new("/usr/syno/bin/synoacltool"))
-}
-
-fn checked_store(root: &Path, acl_tool: &Path) -> Result<File> {
     let slot = Slot::at(root_dir(root)?, STORE)?;
     slot.mkdir(0o700)?;
     let dir = slot.open(libc::O_DIRECTORY)?;
@@ -183,143 +179,7 @@ fn checked_store(root: &Path, acl_tool: &Path) -> Result<File> {
         meta.dev() == slot.parent.metadata()?.dev(),
         ".twinsync must be on the mapped filesystem"
     );
-    if meta.mode() & 0o077 != 0 {
-        check_dsm_access(&dir, acl_tool).inspect_err(|error| {
-            tracing::warn!(
-                mode = format_args!("{:o}", meta.mode() & 0o777),
-                "Staging ACL check failed: {error:#}"
-            );
-        })?;
-    }
     Ok(dir)
-}
-
-fn check_dsm_access(dir: &File, acl_tool: &Path) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::Command;
-
-    // DSM may report 0777 only to the package account. Inspect the pinned
-    // directory, not a path that could be replaced between openat and exec.
-    let fd = dir.as_raw_fd();
-    let mut command = Command::new(acl_tool);
-    // SAFETY: the descriptor stays open through spawn and fchdir is async-signal-safe.
-    unsafe {
-        command.pre_exec(move || checked(libc::fchdir(fd)).map(|_| ()));
-    }
-    let output = command
-        .args(["-get", "."])
-        .env("LC_ALL", "C")
-        .output()
-        .context("Cannot run synoacltool to verify .twinsync permissions")?;
-    ensure!(
-        output.status.success() && output.stderr.is_empty(),
-        "Cannot verify .twinsync ACL as the TwinSync package account (synoacltool {})",
-        output.status
-    );
-    verify_acl(std::str::from_utf8(&output.stdout).context("Invalid .twinsync ACL text")?)
-}
-
-fn verify_acl(text: &str) -> Result<()> {
-    let mut lines = text
-        .lines()
-        .enumerate()
-        .map(|(i, s)| (i + 1, s.trim()))
-        .filter(|(_, s)| !s.is_empty());
-    ensure!(
-        lines.next().map(|(_, s)| s) == Some("ACL version: 1"),
-        "Missing or unsupported .twinsync ACL"
-    );
-    let archive = lines
-        .next()
-        .and_then(|(_, line)| line.strip_prefix("Archive:"))
-        .context("Missing .twinsync ACL flags")?;
-    ensure!(
-        archive
-            .split(',')
-            .any(|flag| flag.trim() == "is_support_ACL"),
-        "DSM ACL support not confirmed for .twinsync"
-    );
-    ensure!(
-        lines
-            .next()
-            .and_then(|(_, line)| line.strip_prefix("Owner:"))
-            .map(str::trim)
-            == Some("[TwinSync(user)]"),
-        "DSM does not identify TwinSync as the .twinsync owner"
-    );
-    let mut writable = false;
-    for (position, (line_number, line)) in lines.enumerate() {
-        // synoacltool may separate the owner header from the ACEs with a dashed rule.
-        if position == 0 && line.len() >= 3 && line.bytes().all(|b| b == b'-') {
-            continue;
-        }
-        writable |=
-            verify_acl_entry(line).with_context(|| format!("DSM ACL line {line_number}"))?;
-    }
-    ensure!(
-        writable,
-        "No applicable TwinSync read/write/traverse grant on .twinsync"
-    );
-    Ok(())
-}
-
-fn verify_acl_entry(line: &str) -> Result<bool> {
-    let (index, entry) = line
-        .strip_prefix('[')
-        .and_then(|line| line.split_once(']'))
-        .with_context(|| {
-            format!(
-                "Invalid .twinsync ACL entry (expected [index], {} bytes, {} colons)",
-                line.len(),
-                line.matches(':').count()
-            )
-        })?;
-    let (entry, level) = entry
-        .trim()
-        .strip_suffix(')')
-        .and_then(|s| s.rsplit_once("(level:"))
-        .context("Invalid .twinsync ACL level")?;
-    index
-        .trim()
-        .parse::<u32>()
-        .context("Invalid .twinsync ACL index")?;
-    let level = level
-        .trim()
-        .parse::<u32>()
-        .context("Invalid .twinsync ACL level")?;
-    let fields: Vec<_> = entry.trim().split(':').collect();
-    let [kind, name, effect, rights, inheritance] = fields.as_slice() else {
-        anyhow::bail!("Unrecognized .twinsync ACL entry")
-    };
-    ensure!(
-        rights.len() == 13
-            && rights
-                .bytes()
-                .zip(b"rwxpdDaARWcCo")
-                .all(|(b, expected)| b == b'-' || b == *expected)
-            && inheritance.len() == 4
-            && inheritance.bytes().all(|b| b"fdin-".contains(&b)),
-        "Invalid .twinsync ACL permissions"
-    );
-    let package_user = *kind == "user" && *name == "TwinSync";
-    if *effect == "deny" {
-        ensure!(
-            !package_user && *kind != "everyone",
-            "Cannot confirm TwinSync access with an explicit .twinsync ACL denial"
-        );
-        return Ok(false);
-    }
-    ensure!(*effect == "allow", "Unknown .twinsync ACL effect");
-    ensure!(
-        matches!(*kind, "user" | "group") && !name.trim().is_empty(),
-        "Expected a named user or group for .twinsync access"
-    );
-    // Inherited share access is allowed, but cannot establish the package's own rights.
-    ensure!(
-        package_user || level > 0,
-        "Only TwinSync may have a direct grant on .twinsync (level 0)"
-    );
-    Ok(package_user && rights.starts_with("rwx") && !inheritance.contains('i'))
 }
 
 // Use the pinned directory for enumeration too. Stop at the first entry
@@ -886,61 +746,24 @@ mod tests {
     }
 
     #[test]
-    fn staging_accepts_inherited_share_grants_but_requires_twinsync_access() -> Result<()> {
+    fn shared_staging_supports_transfer_and_recovery_without_changing_permissions() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let store_path = root.join(STORE);
         fs::create_dir(&store_path)?;
         fs::set_permissions(&store_path, fs::Permissions::from_mode(0o777))?;
-        let acl = "ACL version: 1\nArchive: is_inherit,is_support_ACL\nOwner: [TwinSync(user)]\n\
-            --------------------- \n\
-            [4] user:PhotoStation:allow:rwxpdDaARWcCo:fd-- (level:4)\n\
-            [4] group:administrators:allow:rwxpdDaARWc--:fd-- (level:1)\n\
-            [5] user:TwinSync:allow:rwxpdDaARWc--:fd-- (level:4)\n\
-            [5] user:TwinSync:allow:rwxpdDaARWc--:fd-- (level:3)\n";
-        verify_acl(&acl.replace("--------------------- ", ""))?;
-        verify_acl(acl)?;
-        let error = verify_acl(&format!("{acl}unexpected private account")).unwrap_err();
-        assert!(error.to_string().contains("line 9"));
-        assert!(!format!("{error:#}").contains("private account"));
-        let tool = root.join("synoacltool");
-        fs::write(&tool, format!("#!/bin/sh\nset -eu\ntest \"$1\" = -get\ntest \"$2\" = .\ntest -f ../synoacltool\nprintf '%s' '{acl}'\n"))?;
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
-        let dir = checked_store(root, &tool)?;
-        assert_eq!(dir.metadata()?.mode() & 0o777, 0o777);
-        for invalid in [
-            acl.replace("TwinSync(user)", "Other(user)"),
-            acl.replace("user:TwinSync", "user:Other"),
-            acl.replace("rwxpdDaARWc--", "r-x----------"),
-            acl.replace("fd--", "fdi-"),
-            acl.replace("is_support_ACL", "unknown"),
-            acl.replace("--------------------- ", "----- unexpected"),
-            acl.replace(
-                "--------------------- ",
-                "---------------------\n---------------------",
-            ),
-            format!("{acl}---------------------\n"),
-            format!("{acl}-----[6] group:users:allow:r-x----------:fd-- (level:1)\n"),
-            format!("{acl}[6] user:TwinSync:deny:-w-----------:---- (level:0)\n"),
-            acl.replace("level:4", "level:0"),
-            acl.replace("level:1", "level:0"),
-            acl.replace("level:4", "level:invalid"),
-            acl.replace("user:PhotoStation", "user:"),
-            acl.replace("user:PhotoStation", "unknown:PhotoStation"),
-            format!("{acl}[7] everyone::allow:rwxpdDaARWc--:fd-- (level:4)\n"),
-            format!("{acl}[7] everyone::allow:rwxpdDaARWc--:fd-- (level:0)\n"),
-            format!("{acl}unrecognized entry\n"),
-            String::new(),
-        ] {
-            assert!(verify_acl(&invalid).is_err());
-        }
-        fs::write(&tool, format!("#!/bin/sh\nprintf '%s' '{acl}'\nexit 1\n"))?;
-        assert!(checked_store(root, &tool).is_err());
-        fs::remove_file(&tool)?;
-        assert!(checked_store(root, &tool).is_err());
-        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o700))?;
-        checked_store(root, &tool)?;
+        let op = id();
+        let entry = file("photo.jpg", b"photo");
+        assert_eq!(resume(root, &op)?, 0);
+        append(root, &op, 0, b"photo")?;
+        assert_eq!(commit(root, &op, &entry, None)?, entry.hash);
+        let removal = id();
+        delete(root, &removal, &entry)?;
+        assert_eq!(trash(root)?[0]["path"], entry.path);
+        restore(root, &removal)?;
+        assert_eq!(fs::read(root.join("photo.jpg"))?, b"photo");
+        assert_eq!(store_path.metadata()?.mode() & 0o777, 0o777);
         Ok(())
     }
 

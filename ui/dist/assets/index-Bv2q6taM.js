@@ -138,7 +138,7 @@
         <div>${e.paused?`Paused · `:``}${p(e.done)} completed · ${p(L(e))} ${e.paused?`queued`:`syncing`} · ${p(e.conflicts)} conflicts</div>
       </button>`).join(``)}</div>`:`<h1>Home</h1>${H([],e)}
     ${_(`No shared folders`,e.coordinator?`Map a folder on each NAS to begin syncing.`:`Add a folder on the coordinator.`,`FolderSync`)}
-    ${e.coordinator?`<div class="center">${v(`add`,`Add folder`,`Plus`,`primary`)}</div>`:``}`;if(t.scope===`conflicts`)return`<h1>Conflicts</h1>${W(e,t)}`;if(t.scope===`trash`)return`<h1>Recovery</h1><p>Copies on ${f(e.name)} remain here until you restore or permanently purge them. Users and services with inherited share permissions may also have access.</p>${W(e,t)}`;let n=e.roots.find(e=>e.id===t.root);return n?function(e,t,n){let{tab:r,queue:i}=n,a=e.coordinator?`<div class="toolbar">
+    ${e.coordinator?`<div class="center">${v(`add`,`Add folder`,`Plus`,`primary`)}</div>`:``}`;if(t.scope===`conflicts`)return`<h1>Conflicts</h1>${W(e,t)}`;if(t.scope===`trash`)return`<h1>Recovery</h1><p>Copies on ${f(e.name)} remain here until you restore or permanently purge them. Other users and services may have access through DSM share permissions.</p>${W(e,t)}`;let n=e.roots.find(e=>e.id===t.root);return n?function(e,t,n){let{tab:r,queue:i}=n,a=e.coordinator?`<div class="toolbar">
     ${v(`scan`,`Scan now`,`RefreshCw`,``,z(t.paused))}
     ${t.paused?v(`resume`,`Restart`,`Play`,`primary`):v(`pause`,`Pause`,`Pause`)}
   </div>`:``,o;if(r===`status`)o=`${H([t],e,!0)}<h2>Active queues</h2>${U([t],!0)}`;else if(r===`settings`)o=`<section class="setting"><h2>Folder mapping</h2><dl>

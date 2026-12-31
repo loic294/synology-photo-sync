@@ -87,14 +87,10 @@ Restore refuses to overwrite an existing path. Only purge copies you no longer
 need. Deletions by other applications are outside TwinSync's control.
 
 TwinSync requires `.twinsync` to belong to the package account and be on the
-mapped filesystem. When DSM reports group or other permissions (for example
-`777`), TwinSync checks the directory's Synology ACL instead of assuming it
-is public. TwinSync must have its own read, write and traverse grant. Named
-users and groups, including PhotoStation, may inherit access from the share.
-They may be able to read or modify partial transfers and recovery copies.
-Direct grants to other accounts, grants to everyone and unverifiable ACLs
-stop the transfer.
-TwinSync does not change ACLs or ownership. Existing conflicts need manual
+mapped filesystem. DSM controls who else can access this folder. TwinSync
+does not inspect or change ACLs or reject shared permission modes such as
+`777`. Only map trusted shares: other users or services with access may read
+or modify partial transfers and recovery copies. Existing conflicts need manual
 resolution; retry one known missing file from the NAS with the original first.
 
 ## Development and diagnostics
