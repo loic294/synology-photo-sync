@@ -140,6 +140,21 @@ access and the private `logs/` directory.
 
 ## Upgrade and recovery
 
+For a staging permission error, inspect the affected NAS **as the package user**,
+not just as root. From the mapped directory run:
+
+```sh
+sudo -u TwinSync stat -c '%n uid=%u mode=%a device=%d' "$PWD" "$PWD/.twinsync"
+sudo -u TwinSync /usr/syno/bin/synoacltool -get "$PWD/.twinsync"
+```
+
+Build `0.1.0-14` and later check DSM ACLs when group or other mode bits are set.
+The ACL must identify the TwinSync owner and grant it read, write and traverse
+access without granting others access. The check accepts multiple inheritance
+levels. If the tool fails or its output is ambiguous, the package stops the
+operation and reports why. Do not grant the package root access or recursively
+change the share's permissions.
+
 Back up both NAS independently. Stop both packages before taking consistent
 snapshots of each NAS's **own** entire private data directory and mapped shares,
 including any private recovery folders. Keep permissions and ownership; these
