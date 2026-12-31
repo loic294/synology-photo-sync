@@ -99,6 +99,8 @@ async fn client(app: &App, p: &Peer) -> Result<reqwest::Client> {
     *app.client.lock().unwrap() = Some((id, c.clone()));
     Ok(c)
 }
+pub const IO_TIMING: &str = "x-twinsync-io-us";
+
 pub async fn chunk(
     app: &App,
     root: &str,
@@ -106,7 +108,7 @@ pub async fn chunk(
     offset: u64,
     entry: Option<&Entry>,
     bytes: Option<axum::body::Bytes>,
-) -> Result<axum::body::Bytes> {
+) -> Result<(axum::body::Bytes, Option<(Duration, Duration)>)> {
     let c = app.config()?;
     let p = c.peer.as_ref().context("Not paired")?;
     let port = address(&p.address)?.1;
@@ -128,7 +130,14 @@ pub async fn chunk(
         "Chunk rejected: {}",
         r.text().await?
     );
-    Ok(r.bytes().await?)
+    // Older peers omit timing. Diagnostics must never invalidate a chunk.
+    let timing = r.headers().get(IO_TIMING).and_then(|value| {
+        let (io, flush) = value.to_str().ok()?.split_once(',')?;
+        let io = Duration::from_micros(io.parse().ok()?);
+        let flush = Duration::from_micros(flush.parse().ok()?);
+        Some((io.checked_sub(flush)?, flush))
+    });
+    Ok((r.bytes().await?, timing))
 }
 pub fn bearer(h: &HeaderMap) -> Option<&str> {
     h.get("authorization")?

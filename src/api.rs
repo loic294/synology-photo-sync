@@ -354,19 +354,23 @@ async fn chunk(
         let read = h
             .get("content-type")
             .is_some_and(|v| v == "application/json");
-        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        tokio::task::spawn_blocking(move || -> Result<_> {
             ensure!(root.canonicalize()? == root, "Root unavailable");
-            if read {
-                return files::read(
+            let started = std::time::Instant::now();
+            let (bytes, flush) = if read {
+                let bytes = files::read(
                     &root,
                     &serde_json::from_slice(&data)?,
                     q.offset,
                     engine::CHUNK,
-                );
-            }
-            ensure!(data.len() <= engine::CHUNK, "Oversize chunk");
-            files::append(&root, &q.id, q.offset, &data)?;
-            Ok(Vec::new())
+                )?;
+                (bytes, Duration::ZERO)
+            } else {
+                ensure!(data.len() <= engine::CHUNK, "Oversize chunk");
+                (Vec::new(), files::append(&root, &q.id, q.offset, &data)?)
+            };
+            let timing = format!("{},{}", started.elapsed().as_micros(), flush.as_micros());
+            Ok(([(network::IO_TIMING, timing)], bytes))
         })
         .await?
     }

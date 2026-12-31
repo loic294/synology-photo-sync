@@ -129,6 +129,24 @@ downloads the displayed snapshot as UTF-8 text without fetching newer lines.
 Review paths and addresses before sharing. The viewer is available only to
 signed-in DSM administrators and limits each snapshot to 16 MiB.
 
+For throughput diagnostics, match **Transfer timing** on the coordinator with
+**Destination verification** on the receiver by `job`. `push` sends from the
+coordinator; `pull` receives there. Times ending in `_us` are microseconds.
+`bytes` and `chunks` count only data copied in this attempt, excluding resumed
+bytes. `elapsed_us` measures wall time through the commit response.
+
+- `resume_us` checks the staged offset. `read_us`, `write_us` and `flush_us`
+  total source reads, destination writes and chunk disk flushes. `checkpoint_us`
+  tracks saving progress in SQLite.
+- `http_us` totals chunk request times **including** the peer's disk work.
+  Concurrent requests overlap, so do not add these values to get elapsed time.
+  `missing_peer_samples` counts chunks without peer disk timings (e.g. an older
+  peer); those disk totals are incomplete.
+- `confirm_wait_us` measures waiting for a verification slot. `commit_us` includes
+  the destination's hash check (`verify_us`), final file flush (`final_flush_us`),
+  any replaced file's hash check (`old_verify_us`) and publication. A replayed
+  receipt may not produce another verification entry.
+
 Logs rotate daily under the package data directory (`logs/`, seven files).
 Local agents can read `GET /api/logs?filter=<text>` on the service HTTPS port
 from loopback with the private `diagnostics.token` as a bearer credential.

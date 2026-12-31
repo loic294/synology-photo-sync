@@ -12,6 +12,7 @@ use std::{
     },
     path::Path,
     sync::Mutex,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -478,7 +479,7 @@ pub fn resume(root: &Path, id: &str) -> Result<u64> {
     }
 }
 
-pub fn append(root: &Path, id: &str, offset: u64, data: &[u8]) -> Result<()> {
+pub fn append(root: &Path, id: &str, offset: u64, data: &[u8]) -> Result<Duration> {
     ensure!(data.len() <= MAX_CHUNK, "chunk too large");
     let op = Operation::new(root, id)?;
     if let Some(j) = op.load()? {
@@ -486,7 +487,7 @@ pub fn append(root: &Path, id: &str, offset: u64, data: &[u8]) -> Result<()> {
             offset == 0 && data.is_empty() && j.incoming.is_some_and(|(_, new)| new.size == 0),
             "operation already journaled"
         );
-        return Ok(());
+        return Ok(Duration::ZERO);
     }
     let mut file = op
         .data
@@ -497,8 +498,9 @@ pub fn append(root: &Path, id: &str, offset: u64, data: &[u8]) -> Result<()> {
         "invalid stage or offset"
     );
     file.write_all(data)?;
+    let flush = Instant::now();
     file.sync_data()?;
-    Ok(())
+    Ok(flush.elapsed())
 }
 
 pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Result<String> {
@@ -538,12 +540,19 @@ pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Resu
         }
     }
     ensure!(meta.nlink() == 1, "invalid stage");
+    let started = Instant::now();
     let hash = verify(&stage, entry)?;
+    let verify_time = started.elapsed();
+    let flush = Instant::now();
     stage.sync_all()?;
+    let flush_time = flush.elapsed();
+    let mut old_verify = Duration::ZERO;
     if let Some(old) = old {
         let current = target.open(0)?;
         let snapshot = current.metadata()?;
+        let started = Instant::now();
         verify(&current, old)?;
+        old_verify = started.elapsed();
         if journal.is_none() {
             op.record(old, Some((meta.ino(), entry.clone())))?;
         }
@@ -561,6 +570,14 @@ pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Resu
         op.data.revalidate(&meta)?;
         op.data.move_to(&target, false)?;
     }
+    tracing::info!(
+        job = id,
+        bytes = entry.size,
+        verify_us = verify_time.as_micros() as u64,
+        old_verify_us = old_verify.as_micros() as u64,
+        final_flush_us = flush_time.as_micros() as u64,
+        "Destination verification"
+    );
     Ok(hash)
 }
 

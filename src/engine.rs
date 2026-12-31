@@ -3,6 +3,7 @@ use futures_util::{stream, StreamExt};
 use network::rpc;
 use notify::{RecursiveMode, Watcher};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub const CHUNK: usize = 4 * 1024 * 1024;
@@ -532,9 +533,31 @@ fn check(app: &App, j: &Job) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<()> {
+#[derive(Default)]
+struct TransferTiming {
+    push: bool,
+    resume: Duration,
+    read: Duration,
+    http: Duration,
+    write: Duration,
+    flush: Duration,
+    checkpoint: Duration,
+    bytes: u64,
+    chunks: u64,
+    missing_peer_samples: u64,
+}
+
+async fn copy_bytes(
+    app: &App,
+    j: &Job,
+    source: usize,
+    entry: &Entry,
+    timing: &mut TransferTiming,
+) -> Result<()> {
     let c = app.config()?;
+    timing.push = source == c.side;
     let root = &c.root(&j.root)?.paths[c.side];
+    let resume = Instant::now();
     let start = call(
         app,
         1 - source,
@@ -543,6 +566,7 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
     .await?
     .as_u64()
     .context("Missing resume offset")?;
+    timing.resume = resume.elapsed();
     ensure!(start <= entry.size, "Invalid staged length");
     let db = app.db()?;
     db.execute(
@@ -552,40 +576,67 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
     let mut chunks = stream::iter((start..entry.size).step_by(CHUNK))
         .map(|offset| async move {
             app.checkpoint(&j.root)?;
-            let bytes = if source == c.side {
+            let (bytes, read, http) = if source == c.side {
                 let path = root.clone();
                 let e = entry.clone();
-                tokio::task::spawn_blocking(move || files::read(&path, &e, offset, CHUNK))
-                    .await??
-                    .into()
+                let (bytes, elapsed) = tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
+                    let data = files::read(&path, &e, offset, CHUNK);
+                    (data, started.elapsed())
+                })
+                .await?;
+                (bytes?.into(), Some(elapsed), Duration::ZERO)
             } else {
-                network::chunk(app, &j.root, &j.id, offset, Some(entry), None).await?
+                let started = Instant::now();
+                let (data, io) =
+                    network::chunk(app, &j.root, &j.id, offset, Some(entry), None).await?;
+                (data, io.map(|(read, _)| read), started.elapsed())
             };
             ensure!(
                 bytes.len() as u64 == (entry.size - offset).min(CHUNK as u64),
                 "Incomplete source chunk"
             );
-            Ok::<_, anyhow::Error>((offset, bytes))
+            Ok::<_, anyhow::Error>((offset, bytes, read, http))
         })
         .buffered(3);
     while let Some(chunk) = chunks.next().await {
-        let (offset, bytes) = chunk?;
+        let (offset, bytes, read, http) = chunk?;
+        timing.read = timing.read.saturating_add(read.unwrap_or_default());
+        timing.http += http;
         app.checkpoint(&j.root)?;
         let end = offset + bytes.len() as u64;
-        if source == c.side {
-            network::chunk(app, &j.root, &j.id, offset, None, Some(bytes)).await?;
+        let io = if source == c.side {
+            let started = Instant::now();
+            let (_, io) = network::chunk(app, &j.root, &j.id, offset, None, Some(bytes)).await?;
+            timing.http += started.elapsed();
+            io
         } else {
             let path = root.clone();
             let id = j.id.clone();
-            tokio::task::spawn_blocking(move || files::append(&path, &id, offset, &bytes))
-                .await??;
+            Some(
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let started = Instant::now();
+                    let flush = files::append(&path, &id, offset, &bytes)?;
+                    Ok((started.elapsed() - flush, flush))
+                })
+                .await??,
+            )
+        };
+        if let Some((write, flush)) = io {
+            timing.write = timing.write.saturating_add(write);
+            timing.flush = timing.flush.saturating_add(flush);
         }
+        timing.missing_peer_samples += u64::from(read.is_none() || io.is_none());
+        timing.bytes += end - offset;
+        timing.chunks += 1;
         app.counts.lock().unwrap().record_transfer(
             &j.root,
             end - offset,
             std::time::Instant::now(),
         );
+        let checkpoint = Instant::now();
         db.execute("UPDATE jobs SET bytes=? WHERE id=?", (end, &j.id))?;
+        timing.checkpoint += checkpoint.elapsed();
         app.progress(&j.root);
         tokio::task::yield_now().await;
     }
@@ -623,17 +674,45 @@ async fn transfer(
         cmd["to"] = j.body["to"].clone();
         call(app, dest, cmd).await?;
     } else if let Some(entry) = &versions[source] {
+        let started = Instant::now();
+        let mut timing = TransferTiming::default();
+        let mut wait = Duration::ZERO;
         let _confirmation;
         if !entry.dir {
-            copy_bytes(app, j, source, entry).await?;
+            copy_bytes(app, j, source, entry, &mut timing).await?;
+            let queued = Instant::now();
             // Keep the job running (and its paths reserved) until the receipt is verified.
             _confirmation = confirmations.acquire().await?;
             drop(send);
+            wait = queued.elapsed();
         }
         app.checkpoint(&j.root)?;
         cmd["op"] = json!("commit");
         cmd["entry"] = json!(entry);
-        let ack = call(app, dest, cmd).await?;
+        let commit = Instant::now();
+        let ack = call(app, dest, cmd).await;
+        let commit_time = commit.elapsed();
+        if !entry.dir {
+            info!(
+                job = j.id,
+                root = j.root,
+                direction = if timing.push { "push" } else { "pull" },
+                bytes = timing.bytes,
+                chunks = timing.chunks,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                resume_us = timing.resume.as_micros() as u64,
+                read_us = timing.read.as_micros() as u64,
+                http_us = timing.http.as_micros() as u64,
+                write_us = timing.write.as_micros() as u64,
+                flush_us = timing.flush.as_micros() as u64,
+                checkpoint_us = timing.checkpoint.as_micros() as u64,
+                confirm_wait_us = wait.as_micros() as u64,
+                commit_us = commit_time.as_micros() as u64,
+                missing_peer_samples = timing.missing_peer_samples,
+                "Transfer timing"
+            );
+        }
+        let ack = ack?;
         ensure!(ack == entry.hash, "Bad transfer receipt");
     } else {
         call(

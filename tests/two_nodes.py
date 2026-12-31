@@ -1,6 +1,7 @@
 """Run the native service twice against isolated temporary shares."""
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -249,6 +250,19 @@ def exercise(a, b):
     wait(lambda: a.api("state")["roots"][0]["done"] == 3)
     status = b.api("state")["roots"][0]
     assert (status["done"],status["syncing"],status["conflicts"]) == (3,0,1),status
+    def logs(node):
+        return "\n".join(p.read_text() for p in (node.data / "logs").glob("sync.*"))
+    for direction, receiver, size, chunks in [("push", b, len(payload), 3), ("pull", a, 4, 1)]:
+        line = next(line for line in logs(a).splitlines()
+                    if "Transfer timing" in line and f'direction="{direction}"' in line)
+        assert f"bytes={size} chunks={chunks} " in line and "missing_peer_samples=0" in line, line
+        for field in ("read_us", "http_us", "write_us", "flush_us", "commit_us"):
+            assert re.search(rf"\b{field}=\d+", line), line
+        job = re.search(r'job="[^"]+"', line).group()
+        verification = next(row for row in logs(receiver).splitlines()
+                            if "Destination verification" in row and job in row)
+        assert "verify_us=" in verification and "final_flush_us=" in verification
+        assert "file.bin" not in line + verification and "other.txt" not in line + verification
     conflicts = b.api("list?queue=conflicts")
     assert conflicts["total"] == 1, conflicts
     if os.getenv("TWINSYNC_BROWSER_TEST"):
