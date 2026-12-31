@@ -25,8 +25,8 @@ Do not lower DSM's trust settings.
 ## Pairing and operation
 
 1. Open TwinSync from DSM as an administrator on each NAS. Starting with build
-   `0.1.0-2`, TwinSync opens in a resizable DSM window. **Open in browser** keeps
-   the standalone view available. Build `0.1.0-3` keeps both views on the
+   `0.1.0-2`, TwinSync opens in a resizable DSM window. For the standalone view,
+   visit `/twinsync/` on the same host. Build `0.1.0-3` keeps both views on the
    [DSM origin behind a reverse proxy](packaging/README.md#reverse-proxies-build-010-3-and-later).
    Use HTTPS to protect browser traffic. Give each NAS a distinct
    name and its own reachable HTTPS origin, including the port (default 8743).
