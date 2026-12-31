@@ -114,6 +114,7 @@ function folder(state, root, view) {
       btn('restart','Restart','RotateCcw') + btn('remove','Remove work','Trash2','danger') : ''
     body = tab === 'queues' ? `<div class="toolbar">${btn('back','Queues','ArrowLeft')}
       <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : root.paused ? '' : '<p>Transfers start in queue order.</p>'
+    if (queue === 'files' || queue === 'folders') body += '<p>Counts include files on both NAS. Each copy is counted once.</p>'
     body += list(state, view)
   }
   return `<div class="heading"><h1>${esc(rootName(root))}</h1>${actions}</div>
@@ -136,6 +137,23 @@ function settings(state) {
       ${state.ignorePending ? '<p role="status">Patterns saved. Waiting for active work to finish before applying them.</p>' : ''}
       <form id="ignore"><textarea class="textarea" aria-label="Ignore patterns" rows="6" name="ignore" placeholder="*.tmp" ${disabled(!state.coordinator)}>${esc(state.ignore.join('\n'))}</textarea>
       ${state.coordinator ? `<button class="btn primary" ${disabled(state.ignorePending)}>Save patterns</button>` : ''}</form></section>`
+}
+
+function rowProgress(item, view) {
+  if (view.tab === 'syncing') {
+    return `${meter(item.bytes,item.size,'Bytes transferred')}<small>${bytes(item.bytes)} / ${bytes(item.size)}</small>`
+  }
+  const sync = view.queue === 'sync'
+  const directory = sync && (item.local ?? item.remote)?.dir
+  const done = sync ? 0 : item.filesDone ?? 0
+  const total = sync ? 1 : item.filesTotal
+  const unit = directory ? 'folder' : total === 1 ? 'file' : 'files'
+  if (total == null) {
+    const label = done ? `${number(done)} ${done === 1 ? 'file' : 'files'} ${view.queue === 'folders' ? 'found' : 'processed'}` :
+      item.status === 'running' ? 'Counting files…' : 'Not counted yet'
+    return `<progress aria-label="File count pending"></progress><small>${label}</small>`
+  }
+  return `${meter(done,total,directory ? 'Folders processed' : 'Files processed')}<small>${number(done)} / ${number(total)} ${unit}</small>`
 }
 
 function list(state, view) {
@@ -166,12 +184,12 @@ function list(state, view) {
         </div></div>`
   }
   return `<div class="toolbar">${pager}</div><section class="rows">${items.map(item => `
-    <div class="file-row">${trash ? icon('Trash2',22) : preview(item)}<div class="file-info"><strong>${esc(item.path)}</strong>
+    <div class="file-row">${trash ? icon('Trash2',22) : view.queue !== 'sync' ? icon('Folder',22) : preview(item)}<div class="file-info"><strong>${esc(item.path || '/')}</strong>
     <small>${trash ? `${esc(state.roots.find(r => r.id === item.root)?.local)}${item.modified == null ? '' : ` · Modified ${esc(new Date(item.modified).toLocaleString())}`}` :
       [item.action,item.status].filter(Boolean).map(esc).join(' · ')}</small>${item.error ? `<p class="error">${esc(item.error)}</p>` : ''}</div>
     ${trash ? `<span>${bytes(item.size)}</span>${btn('restore','Restore','RotateCcw','',`data-id="${esc(item.id)}"`)}
       ${btn('purge','Purge','Trash2','danger',`data-id="${esc(item.id)}"`)}` :
-      `<div class="transfer">${meter(item.bytes,item.size,'Bytes transferred')}<small>${bytes(item.bytes)} / ${bytes(item.size)}</small></div>`}
+      `<div class="transfer">${rowProgress(item,view)}</div>`}
     </div>`).join('')}</section>`
 }
 

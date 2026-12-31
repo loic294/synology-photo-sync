@@ -664,7 +664,15 @@ fn items(a: &App, side: usize, q: View) -> Result<Value> {
     while let Some(r) = rows.next()? {
         let b: Value = serde_json::from_str(&r.get::<_, String>(3)?)?;
         let source = b["source"].as_u64().unwrap_or(0) as usize;
-        out.push(json!({"id":r.get::<_,String>(0)?,"root":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"action":b["action"],"size":b["versions"][source]["size"].as_u64().unwrap_or(0),"bytes":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"error":r.get::<_,String>(6)?,"local":b["versions"][side],"remote":b["versions"][1-side]}))
+        let id: String = r.get(0)?;
+        let count = a.counts.lock().unwrap().counts(&id);
+        out.push(
+            json!({"id":id,"root":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,
+            "action":b["action"],"size":b["versions"][source]["size"].as_u64().unwrap_or(0),
+            "bytes":r.get::<_,i64>(4)?,"filesDone":count.done,"filesTotal":count.total,
+            "status":r.get::<_,String>(5)?,"error":r.get::<_,String>(6)?,
+            "local":b["versions"][side],"remote":b["versions"][1-side]}),
+        )
     }
     Ok(json!({"total":total,"items":out}))
 }
@@ -795,10 +803,14 @@ async fn stream(a: &App, mut s: WebSocket, q: View, remote: bool) -> Result<()> 
         }
         return Ok(());
     }
+    let mut subscription = progress::Subscription::new(a);
     loop {
         let mut packet = json!({"state":snapshot(a,side)?});
         if !q.queue.is_empty() {
             packet["list"] = items(a, side, q.clone())?;
+            if matches!(q.queue.as_str(), "folders" | "files" | "check") {
+                subscription.set(&packet["list"]["items"]);
+            }
         }
         s.send(Message::Text(packet.to_string().into())).await?;
         loop {
@@ -806,6 +818,11 @@ async fn stream(a: &App, mut s: WebSocket, q: View, remote: bool) -> Result<()> 
                 _=s.recv()=>return Ok(()),
                 topic=events.recv()=>{
                     let topic=topic.unwrap_or_else(|_|"all".into());
+                    if let Some(id)=topic.strip_prefix("count:"){
+                        if subscription.ids.contains(id){break}
+                        continue
+                    }
+                    if topic=="watch-counts"{continue}
                     if topic=="config"||topic=="online"{return Ok(())}
                     if topic=="all"||topic==q.scope||matches!(q.scope.as_str(),"home"|"conflicts"){break}
                 }

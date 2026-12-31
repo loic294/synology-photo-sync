@@ -78,8 +78,29 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     if op == "scan" || op == "folders" {
+        let job = v["job"].as_str().unwrap_or("untracked");
+        let started = std::time::Instant::now();
+        let mut last_log = started;
+        let top_level = v["path"] == "";
+        if top_level {
+            info!(root = id, job, op, "Root scan started");
+        }
+        let mut counter = v["job"]
+            .as_str()
+            .map(|job| progress::Counter::new(app, job, c.side));
+        let mut files = 0;
+        let mut report = |done, total| {
+            files = done;
+            if last_log.elapsed() >= Duration::from_secs(30) {
+                info!(root = id, job, op, done, ?total, "Scan in progress");
+                last_log = std::time::Instant::now();
+            }
+            if let Some(counter) = &mut counter {
+                counter.report(done, total)
+            }
+        };
         let mut entries = if op == "folders" {
-            index::folders_until_pause(root, &c.ignore, &|| app.checkpoint(id))?
+            index::folders_until_pause(root, &c.ignore, &|| app.checkpoint(id), &mut report)?
                 .into_iter()
                 .map(Value::String)
                 .collect::<Vec<_>>()
@@ -91,7 +112,11 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
                 text(v, "path")?,
                 &c.ignore,
                 v["verify"] == true,
-                &|| app.checkpoint(id),
+                &mut |done, total| {
+                    app.checkpoint(id)?;
+                    report(done, Some(total));
+                    Ok(())
+                },
             )?
             .iter()
             .map(|e| json!(e))
@@ -109,8 +134,18 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
             hash.update(&serde_json::to_vec(entry)?);
         }
         let digest = hash.finalize().to_hex().to_string();
+        if top_level || started.elapsed() >= Duration::from_secs(30) {
+            info!(
+                root = id,
+                job,
+                op,
+                files,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Scan completed"
+            );
+        }
         if v["digest"] == digest {
-            return Ok(json!({"same":true}));
+            return Ok(json!({"same":true,"files":files}));
         }
         let key = uid();
         let tx = db.transaction()?;
@@ -121,7 +156,9 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
             )?;
         }
         tx.commit()?;
-        return Ok(json!({"id":key,"count":entries.len().div_ceil(1000),"digest":digest}));
+        return Ok(
+            json!({"id":key,"count":entries.len().div_ceil(1000),"digest":digest,"files":files}),
+        );
     }
     if op == "trash" {
         return Ok(Value::Array(files::trash(root)?));
@@ -210,7 +247,18 @@ async fn manifest(
             |r| r.get(0),
         )
         .optional()?;
-    let meta=call(app,side,json!({"op":if folders{"folders"}else{"scan"},"root":j.root,"path":j.path,"verify":j.body,"digest":digest})).await?;
+    let meta=call(app,side,json!({"op":if folders{"folders"}else{"scan"},"job":j.id,"root":j.root,"path":j.path,"verify":j.body,"digest":digest})).await?;
+    if let Some(done) = meta["files"].as_u64() {
+        progress::update(
+            app,
+            &j.id,
+            side,
+            progress::Count {
+                done,
+                total: Some(done),
+            },
+        );
+    }
     if meta["same"] == true {
         return Ok(None);
     }
@@ -277,6 +325,15 @@ async fn scan(app: &App, j: &Job) -> Result<()> {
         .parse()?;
     let fetch = |side: usize| async move {
         if mask & (1 << side) == 0 {
+            progress::update(
+                app,
+                &j.id,
+                side,
+                progress::Count {
+                    done: 0,
+                    total: Some(0),
+                },
+            );
             Ok(Some(("absent".to_string(), vec![])))
         } else {
             manifest(app, j, side, false).await
@@ -362,6 +419,24 @@ fn decode(raw: Option<String>) -> Result<Option<Entry>> {
 fn check(app: &App, j: &Job) -> Result<()> {
     let mut db = app.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let total: u64 = tx.query_row(
+        "SELECT count(*) FROM pairs WHERE root=? AND parent=? AND
+        (json_extract(a,'$.dir')=0 OR json_extract(b,'$.dir')=0 OR json_extract(base,'$.dir')=0)",
+        (&j.root, &j.path),
+        |row| row.get(0),
+    )?;
+    let mut counter = progress::Counter::new(app, &j.id, 0);
+    progress::update(
+        app,
+        &j.id,
+        1,
+        progress::Count {
+            done: 0,
+            total: Some(0),
+        },
+    );
+    let mut done = 0;
+    counter.report(done, Some(total));
     let mut q = tx.prepare("SELECT path,a,b,base FROM pairs WHERE root=? AND parent=?")?;
     let mut rows = q.query((&j.root, &j.path))?;
     while let Some(r) = rows.next()? {
@@ -371,6 +446,13 @@ fn check(app: &App, j: &Job) -> Result<()> {
         let b = decode(r.get(2)?)?;
         let base = decode(r.get(3)?)?;
         let decision = decide(a.as_ref(), b.as_ref(), base.as_ref());
+        if [&a, &b, &base]
+            .into_iter()
+            .any(|entry| entry.as_ref().is_some_and(|e| !e.dir))
+        {
+            done += 1;
+            counter.report(done, Some(total));
+        }
         if tx
             .prepare("SELECT 1 FROM jobs WHERE root=? AND path=? AND kind='sync'")?
             .exists((&j.root, &path))?
@@ -652,6 +734,8 @@ async fn process(app: &App, kind: &str) -> Result<bool> {
     let Some(j) = claim(&mut app.db()?, kind)? else {
         return Ok(false);
     };
+    let _scan =
+        matches!(kind, "files" | "folders").then(|| progress::Counter::new(app, &j.id, c.side));
     app.progress(&j.root);
     let result = match kind {
         "folders" => discover(app, &j).await,
@@ -849,7 +933,12 @@ async fn flush(app: &App) -> Result<()> {
                 if let Ok(root) = c.root(&id) {
                     let root = &root.paths[c.side];
                     let dirs = if path == "/" {
-                        index::folders_until_pause(root, &c.ignore, &|| local.checkpoint(&id))?
+                        index::folders_until_pause(
+                            root,
+                            &c.ignore,
+                            &|| local.checkpoint(&id),
+                            &mut |_, _| {},
+                        )?
                     } else if path.starts_with("/move") {
                         vec![]
                     } else {
@@ -863,7 +952,7 @@ async fn flush(app: &App) -> Result<()> {
                             &folder,
                             &c.ignore,
                             false,
-                            &|| local.checkpoint(&id),
+                            &mut |_, _| local.checkpoint(&id),
                         )?;
                     }
                 }

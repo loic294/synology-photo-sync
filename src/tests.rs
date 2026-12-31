@@ -157,6 +157,57 @@ fn restart_recovers_in_flight_work_and_preserves_path_order() -> Result<()> {
 }
 
 #[test]
+fn scan_counts_track_both_sides_and_only_direct_regular_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::open(dir.path().to_owned())?;
+    let root = dir.path().canonicalize()?.join("library");
+    std::fs::create_dir_all(root.join("nested"))?;
+    for name in ["a", "b", "ignored.tmp", "nested/child"] {
+        std::fs::write(root.join(name), "x")?;
+    }
+    let mut counts = vec![];
+    index::scan_until_pause(
+        &mut app.db()?,
+        "r",
+        &root,
+        "",
+        &["*.tmp".into()],
+        false,
+        &mut |done, total| {
+            counts.push((done, total));
+            Ok(())
+        },
+    )?;
+    counts.dedup();
+    assert_eq!(counts, [(0, 2), (1, 2), (2, 2)]);
+    let mut local = progress::Counter::new(&app, "job", 0);
+    local.report(1, Some(2));
+    assert_eq!(app.counts.lock().unwrap().counts("job").total, None);
+    progress::update(
+        &app,
+        "job",
+        1,
+        progress::Count {
+            done: 3,
+            total: Some(5),
+        },
+    );
+    assert_eq!(
+        app.counts.lock().unwrap().counts("job"),
+        progress::Count {
+            done: 4,
+            total: Some(7)
+        }
+    );
+    drop(local);
+    assert_eq!(
+        app.counts.lock().unwrap().counts("job"),
+        progress::Count::default()
+    );
+    Ok(())
+}
+
+#[test]
 fn manifest_pages_are_bounded_and_repeat_scan_only_returns_confirmation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?.join("library");
@@ -180,6 +231,9 @@ fn manifest_pages_are_bounded_and_repeat_scan_only_returns_confirmation() -> Res
         assert_eq!(page.as_array().unwrap().len(), len);
     }
     scan["digest"] = response["digest"].clone();
-    assert_eq!(engine::local(&app, &c, &scan)?, json!({"same":true}));
+    assert_eq!(
+        engine::local(&app, &c, &scan)?,
+        json!({"same":true,"files":1001})
+    );
     Ok(())
 }

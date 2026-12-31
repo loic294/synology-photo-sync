@@ -27,7 +27,7 @@ function file(index) {
   return {
     root:'root-1', path, id:String(index), local,
     remote:index === 1 ? null : {...local, modified:1700000100000, size:2048, hash:'e'.repeat(64)},
-    action:'Copy', status:'Waiting', bytes:256, size:1024,
+    action:'Copy', status:'Waiting', bytes:256, size:1024, filesDone:13, filesTotal:42,
   }
 }
 
@@ -175,6 +175,26 @@ test('conflict details, lazy thumbnails, paged selection and 1,001 decisions', a
   await page.waitForSelector('dialog',{state:'hidden'})
   assert.deepEqual(actions.map(a => [a.action,a.choice,a.ids.length]),[['resolve','both',1000],['resolve','both',1]])
   assert.equal(new Set(actions.flatMap(a => a.ids)).size,1001)
+})
+
+test('queue details report file counts while Syncing reports transfer bytes', async t => {
+  const {page,action,push,state} = await open(t)
+  await action('folder')
+  await page.click('[data-tab=queues]')
+  await page.click('[data-queue=files]')
+  await page.getByText('13 / 42 files').waitFor()
+  const bar = page.locator('.transfer progress')
+  assert.equal(await bar.getAttribute('value'),'13')
+  assert.equal(await bar.getAttribute('max'),'42')
+  await page.waitForLoadState('networkidle')
+  push({state,list:{total:1,items:[{...file(0),filesDone:26}]}})
+  await page.getByText('26 / 42 files').waitFor()
+  await action('back')
+  await page.click('[data-queue=sync]')
+  await page.getByText('0 / 1 file',{exact:true}).waitFor()
+  await page.click('[data-tab=syncing]')
+  await page.getByText('256 B / 1 KiB').waitFor()
+  assert.equal(await bar.getAttribute('max'),'1024')
 })
 
 test('folder controls pause and restart the same folder across tabs', async t => {

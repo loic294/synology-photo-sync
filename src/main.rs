@@ -16,6 +16,7 @@ mod files;
 mod handover;
 mod index;
 mod network;
+mod progress;
 mod store;
 #[cfg(test)]
 mod tests;

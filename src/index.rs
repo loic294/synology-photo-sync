@@ -141,7 +141,7 @@ fn visit(
     root: &Path,
     folder: &str,
     rules: &GlobSet,
-    dirs_only: bool,
+    mut discovery: Option<&mut dyn FnMut()>,
     mut accept: impl FnMut(String, Metadata) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -149,7 +149,10 @@ fn visit(
         "excluded folder: {folder}"
     );
     let Some(before) = directory(root, folder)? else {
-        ensure!(!dirs_only, "folder disappeared during discovery: {folder}");
+        ensure!(
+            discovery.is_none(),
+            "folder disappeared during discovery: {folder}"
+        );
         return Ok(());
     };
     let path = root.join(folder);
@@ -160,7 +163,12 @@ fn visit(
             continue;
         }
         let kind = child.file_type()?;
-        if !kind.is_dir() && (dirs_only || !kind.is_file()) {
+        if kind.is_file() {
+            if let Some(count) = &mut discovery {
+                count();
+                continue;
+            }
+        } else if !kind.is_dir() {
             continue;
         }
         let m = child.metadata()?;
@@ -177,32 +185,48 @@ fn visit(
 
 #[cfg(test)]
 fn folders(root: &Path, ignore: &[String]) -> Result<Vec<String>> {
-    folders_until_pause(root, ignore, &|| Ok(()))
+    folders_until_pause(root, ignore, &|| Ok(()), &mut |_, _| {})
 }
 
 pub fn folders_until_pause(
     root: &Path,
     ignore: &[String],
     checkpoint: &dyn Fn() -> Result<()>,
+    report: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Vec<String>> {
     let rules = patterns(ignore)?;
     let mut result = vec![String::new()];
     let mut next = 0;
+    let mut files = 0;
     while next < result.len() {
         checkpoint()?;
         let folder = result[next].clone();
         let start = result.len();
-        visit(root, &folder, &rules, true, |relative, _| {
-            result.push(relative);
-            Ok(())
-        })?;
+        visit(
+            root,
+            &folder,
+            &rules,
+            Some(&mut || {
+                files += 1;
+                report(files, None)
+            }),
+            |relative, _| {
+                result.push(relative);
+                Ok(())
+            },
+        )?;
         result[start..].sort_unstable();
         next += 1;
     }
+    report(files, Some(files));
     Ok(result)
 }
 
-fn digest(path: &Path, expected: &str, checkpoint: &dyn Fn() -> Result<()>) -> Result<String> {
+fn digest(
+    path: &Path,
+    expected: &str,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
     use std::io::Read;
     let mut file = OpenOptions::new()
         .read(true)
@@ -262,7 +286,7 @@ fn scan(
     ignore: &[String],
     verify: bool,
 ) -> Result<Vec<Entry>> {
-    scan_until_pause(db, id, root, folder, ignore, verify, &|| Ok(()))
+    scan_until_pause(db, id, root, folder, ignore, verify, &mut |_, _| Ok(()))
 }
 
 pub fn scan_until_pause(
@@ -272,7 +296,7 @@ pub fn scan_until_pause(
     folder: &str,
     ignore: &[String],
     verify: bool,
-    checkpoint: &dyn Fn() -> Result<()>,
+    report: &mut dyn FnMut(u64, u64) -> Result<()>,
 ) -> Result<Vec<Entry>> {
     let rules = patterns(ignore)?;
     let key = root.as_os_str().as_bytes();
@@ -305,12 +329,21 @@ pub fn scan_until_pause(
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     let mut entries = Vec::new();
     let mut updates = Vec::new();
+    let before = directory(root, folder)?.as_ref().map(stamp);
+    let mut children = Vec::new();
+    let mut total = 0;
+    visit(root, folder, &rules, None, |path, m| {
+        total += u64::from(m.is_file());
+        children.push((path, m));
+        Ok(())
+    })?;
+    let mut done = 0;
+    report(done, total)?;
     {
         let mut birth = db.prepare(
             "SELECT created FROM index_birth WHERE mapping=?1 AND root=?2 AND identity=?3",
         )?;
-        visit(root, folder, &rules, false, |path, m| {
-            checkpoint()?;
+        for (path, m) in children {
             let current = stamp(&m);
             let cached = old.remove(&path).filter(|(s, _)| *s == current);
             let dir = m.is_dir();
@@ -319,7 +352,7 @@ pub fn scan_until_pause(
             } else if let Some((_, hash)) = cached.as_ref().filter(|_| !verify) {
                 hash.clone()
             } else {
-                digest(&root.join(&path), &current, checkpoint)?
+                digest(&root.join(&path), &current, &mut || report(done, total))?
             };
             let created = birth
                 .query_row(params![id, key, identity(&m)], |row| {
@@ -351,9 +384,14 @@ pub fn scan_until_pause(
                     .map(|t| t.div_euclid(1_000_000)),
                 hash,
             });
-            Ok(())
-        })?;
+            done += u64::from(!dir);
+            report(done, total)?;
+        }
     }
+    ensure!(
+        before == directory(root, folder)?.as_ref().map(stamp),
+        "directory changed during scan: {folder}"
+    );
     let after = fs::symlink_metadata(root)?;
     ensure!(
         after.dev() == mapped.dev() && after.ino() == mapped.ino(),

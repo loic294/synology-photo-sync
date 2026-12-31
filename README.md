@@ -57,6 +57,10 @@ Do not lower DSM's trust settings.
    Coordinator handover requires both instances online; never force a second
    coordinator during an outage.
 
+**Queues** shows progress in files. Scans count each copy on each NAS, while
+checks count each relative file path once. Folder discovery shows how many files
+it has found until the total is known. **Syncing** shows bytes transferred per file.
+
 ### Pause a shared folder
 
 On the coordinator, select the folder and choose **Pause** beside **Scan now**.

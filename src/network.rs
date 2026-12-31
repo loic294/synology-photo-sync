@@ -271,19 +271,46 @@ fn online(app: &App, value: bool) {
         .store(value, std::sync::atomic::Ordering::Release);
     app.signal("online");
 }
+#[derive(Serialize, Deserialize)]
+enum ScanEvent {
+    Watch(std::collections::BTreeSet<String>),
+    Counts(std::collections::HashMap<String, progress::Count>),
+}
+
 pub async fn incoming(app: App, mut ws: WebSocket) -> Result<()> {
     let c = app.config()?;
     ensure!(c.leader == c.side, "Not coordinator");
     let mut events = app.events.subscribe();
     let mut ready = false;
+    let mut watched = app.counts.lock().unwrap().watched();
+    if !watched.is_empty() {
+        ws.send(Message::Text(
+            json!(ScanEvent::Watch(watched.clone())).to_string().into(),
+        ))
+        .await?;
+    }
     loop {
         tokio::select! {
             msg=ws.recv()=>match msg{
                 Some(Ok(Message::Text(t))) if t=="dirty"=>{if !ready{online(&app,true);ready=true;}app.signal("pull")},
+                Some(Ok(Message::Text(t)))=>{
+                    if let Ok(ScanEvent::Counts(counts))=serde_json::from_str(&t){
+                        for (id,count) in counts{
+                            if watched.contains(&id){progress::update(&app,&id,1-c.side,count)}
+                        }
+                    }
+                },
                 None|Some(Err(_))|Some(Ok(Message::Close(_)))=>break,
                 _=>{}
             },
-            event=events.recv()=>if matches!(event.as_deref(),Ok("config"|"reconnect")|Err(_)) {break},
+            event=events.recv()=>match event.as_deref(){
+                Ok("config"|"reconnect")|Err(_)=>break,
+                Ok("watch-counts")=>{
+                    watched=app.counts.lock().unwrap().watched();
+                    if ws.send(Message::Text(json!(ScanEvent::Watch(watched.clone())).to_string().into())).await.is_err(){break}
+                }
+                _=>{}
+            },
             _=tokio::time::sleep(Duration::from_secs(25))=>if ws.send(Message::Ping(vec![].into())).await.is_err(){break}
         }
     }
@@ -319,11 +346,32 @@ async fn follow(app: &App, p: &Peer) -> Result<()> {
     }
     online(app, true);
     ws.send(Wire::Text("dirty".into())).await?;
+    let side = app.config()?.side;
+    let mut watched = std::collections::BTreeSet::new();
     loop {
         tokio::select! {
-            msg=ws.next()=>match msg {None|Some(Ok(Wire::Close(_)))=>break,Some(Err(e))=>return Err(e.into()),_=>{}},
-            event=events.recv()=>match event.as_deref(){Ok("dirty")|Err(_)=>ws.send(Wire::Text("dirty".into())).await?,Ok("config")=>break,_=>{}},
+            msg=ws.next()=>match msg {
+                None|Some(Ok(Wire::Close(_)))=>break,
+                Some(Err(e))=>return Err(e.into()),
+                Some(Ok(Wire::Text(text)))=>{
+                    if let Ok(ScanEvent::Watch(ids))=serde_json::from_str(&text){watched=ids}else{continue}
+                }
+                _=>continue
+            },
+            event=events.recv()=>match event.as_deref(){
+                Ok("dirty")|Err(_)=>{ws.send(Wire::Text("dirty".into())).await?;continue},
+                Ok("config")=>break,
+                Ok(topic) if topic.strip_prefix("count:").is_some_and(|id|watched.contains(id))=>{},
+                _=>continue
+            },
             _=tokio::time::sleep(Duration::from_secs(20))=>ws.send(Wire::Ping(vec![].into())).await?
+        }
+        let counts = progress::local_counts(app, side, &watched);
+        if !counts.is_empty() {
+            ws.send(Wire::Text(
+                json!(ScanEvent::Counts(counts)).to_string().into(),
+            ))
+            .await?;
         }
     }
     Ok(())

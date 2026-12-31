@@ -53,6 +53,7 @@ impl Config {
 #[derive(Clone)]
 pub struct App(pub Arc<Inner>);
 pub struct Inner {
+    pub counts: Mutex<progress::Progress>,
     pub data: PathBuf,
     pub events: broadcast::Sender<String>,
     pub work: Notify,
@@ -131,6 +132,7 @@ impl App {
             put(&db, "diagnostics", &key)?;
         }
         let app = Self(Arc::new(Inner {
+            counts: Default::default(),
             data,
             events: broadcast::channel(512).0,
             work: Notify::new(),
