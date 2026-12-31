@@ -4,24 +4,25 @@ import assert from 'node:assert/strict'
 
 const browser = await chromium.launch()
 try {
-  const [address, ticket, nonce, desktop] = JSON.parse(process.env.TEST_LOGIN)
-  const page = await browser.newPage({ignoreHTTPSErrors:true})
+  const desktop = process.env.TEST_DESKTOP
+  const page = await browser.newPage()
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
   page.setDefaultTimeout(10000)
-  const frameURL = `${address}/window/${nonce}`
-  // Use a real loopback HTTPS origin for the desktop and redirect the CGI request.
-  await page.route(`${desktop}/webman/3rdparty/TwinSync/launch.cgi?window=1`, route =>
-    route.fulfill({status:302,headers:{location:`${frameURL}#login=${ticket}`}}))
+  page.context().on('request', request => {
+    if (new URL(request.url()).origin !== desktop) errors.push('Escaped DSM origin')
+  })
   await page.goto(desktop)
-  await page.setContent('<!doctype html><style>v-app-window{display:block;height:700px}</style><body></body>')
   // Replace only the DSM-provided components; run the actual packaged window and service.
   await page.evaluate(() => {
     window.SYNO = {namespace(){}, SDS:{App:{TwinSync:{}}}}
     window.Vue = {extend(component){return component}}
   })
   await page.addScriptTag({path:'packaging/ui/TwinSync.js'})
-  const snapshot = page.waitForEvent('websocket').then(ws => ws.waitForEvent('framereceived'))
+  const snapshot = page.waitForEvent('websocket').then(ws => {
+    assert.equal(new URL(ws.url()).origin, desktop.replace('http:', 'ws:'))
+    return ws.waitForEvent('framereceived')
+  })
   await page.evaluate(() => {
     const h = (tag, options, children) => {
       const node = document.createElement(tag)
@@ -41,9 +42,15 @@ try {
   await frame.locator('.conflict-row').first().waitFor()
   assert.equal(await frame.locator('.conflict-row').count(), 1)
   assert.equal(page.context().pages().length, 1)
-  assert.equal(await page.getByRole('link',{name:'Open in browser'}).getAttribute('target'), '_blank')
-  assert.equal((await page.request.get(frameURL)).ok(), false)
-  assert.equal((await page.request.get(address)).headers()['content-security-policy'], "frame-ancestors 'none'")
+  const popup = page.waitForEvent('popup')
+  await page.getByRole('link',{name:'Open in browser'}).click()
+  const standalone = await popup
+  await standalone.getByRole('heading',{name:'Home'}).waitFor()
+  assert.equal(standalone.url(),`${desktop}/twinsync/`)
+  assert.equal((await page.request.get(`${desktop}/twinsync/`)).headers()['content-security-policy'], "frame-ancestors 'self'")
+  assert.equal((await page.request.get(`${desktop}/twinsync/api/state`)).status(),401)
+  assert.equal((await page.request.get(`${desktop}/twinsync/api/logs`)).status(),404)
+  assert.equal((await page.request.post(`${desktop}/twinsync/peer`)).status(),404)
   assert.deepEqual(errors, [])
 } finally {
   await browser.close()

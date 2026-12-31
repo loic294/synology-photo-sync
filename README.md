@@ -26,7 +26,9 @@ Do not lower DSM's trust settings.
 
 1. Open TwinSync from DSM as an administrator on each NAS. Starting with build
    `0.1.0-2`, TwinSync opens in a resizable DSM window. **Open in browser** keeps
-   the standalone view available. Give each NAS a distinct
+   the standalone view available. Build `0.1.0-3` keeps both views on the
+   [DSM origin behind a reverse proxy](packaging/README.md#reverse-proxies-build-010-3-and-later).
+   Use HTTPS to protect browser traffic. Give each NAS a distinct
    name and its own reachable HTTPS origin, including the port (default 8743).
    If changing the port, restart before pairing. Allow both directions.
 2. Copy the second NAS's one-use invitation to the first over a trusted channel.
@@ -66,7 +68,7 @@ python3 tests/two_nodes.py
 ```
 
 The integration runner uses two temporary data directories, loopback clients
-and disposable folders, not DSM accounts. With Playwright Chromium installed,
+and disposable folders, not DSM accounts. With Playwright Chromium and nginx installed,
 run `npm --prefix ui test` and `TWINSYNC_BROWSER_TEST=1 python3 tests/two_nodes.py`.
 For separate scale checks, use `cargo test --release library_scale -- --ignored --nocapture`
 and `cargo build --release` followed by

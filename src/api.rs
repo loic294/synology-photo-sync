@@ -17,65 +17,45 @@ use rust_embed::RustEmbed;
 #[derive(RustEmbed)]
 #[folder = "ui/dist/"]
 struct Assets;
-pub fn router(app: App) -> Router {
+fn browser_routes() -> Router<App> {
     Router::new()
-        .route("/window/{nonce}", route(window))
         .route("/api/login", post(login))
         .route("/api/ws", route(socket))
         .route("/api/action", post(action))
-        .route("/api/logs", route(logs))
         .route("/api/state", route(state))
         .route("/api/list", route(list))
         .route("/api/browse", route(dirs))
         .route("/api/preview", route(preview))
+        .fallback(asset)
+}
+
+pub fn router(app: App) -> Router {
+    browser_routes()
+        .route("/api/logs", route(logs))
         .route("/pair", post(pair))
         .route("/peer", post(peer))
         .route("/chunk", post(chunk))
         .route("/control", route(control))
         .route("/observe", route(observe))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
-        .fallback(asset)
         .with_state(app)
 }
-async fn window(
-    State(a): State<App>,
-    axum::extract::Path(nonce): axum::extract::Path<String>,
-    h: HeaderMap,
-    uri: Uri,
-) -> Response {
-    let result: Result<Response> = (|| {
+pub async fn serve_desktop(app: App, path: PathBuf) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    ensure!(path.is_absolute(), "Expected absolute UI socket path");
+    if let Ok(meta) = path.symlink_metadata() {
         ensure!(
-            nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Unauthorized"
+            meta.file_type().is_socket(),
+            "UI socket path already occupied"
         );
-        let file = a.data.join(format!("frame-{nonce}"));
-        let meta = file
-            .symlink_metadata()
-            .context("Reopen TwinSync from DSM")?;
-        ensure!(
-            meta.is_file() && meta.modified()?.elapsed()? < Duration::from_secs(60),
-            "Unauthorized"
-        );
-        let port = std::fs::read_to_string(&file)?.trim().parse::<u16>()?;
-        let authority = uri
-            .authority()
-            .cloned()
-            .or_else(|| h.get("host")?.to_str().ok()?.parse().ok())
-            .context("Missing service host")?;
-        let host = authority.host();
-        ensure!(
-            !host.contains(['*', ';', ',', '\'', '"', '\\', '%']),
-            "Invalid host"
-        );
-        let policy = format!("frame-ancestors https://{host}:{port}").parse()?;
-        std::fs::remove_file(file)?;
-        let mut page = static_file("index.html");
-        page.headers_mut().insert("content-security-policy", policy);
-        page.headers_mut()
-            .insert("cache-control", "no-store".parse()?);
-        Ok(page)
-    })();
-    result.unwrap_or_else(|e| response(Err(e)))
+        std::fs::remove_file(&path)?;
+    }
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    // DSM's nginx runs as a different user. Only the browser routes are exposed;
+    // requests still require an administrator ticket or an authenticated session.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    axum::serve(listener, browser_routes().with_state(app)).await?;
+    Ok(())
 }
 async fn asset(uri: Uri) -> Response {
     let path = match uri.path() {
@@ -100,7 +80,7 @@ fn static_file(path: &str) -> Response {
             ("content-type", mime),
             ("x-content-type-options", "nosniff"),
             ("referrer-policy", "no-referrer"),
-            ("content-security-policy", "frame-ancestors 'none'"),
+            ("content-security-policy", "frame-ancestors 'self'"),
         ],
         file.data.into_owned(),
     )

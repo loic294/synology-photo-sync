@@ -47,34 +47,35 @@ class Launcher(Workspace):
 
     def test_admin_handoff(self):
         response = self.launch()
-        token = re.search(r":8743/#login=([a-f0-9]{64})", response)[1]
+        token = re.search(r"/twinsync/#login=([a-f0-9]{64})", response)[1]
         self.assertNotIn("untrusted.local", response)
         self.assertNotIn(token, response.split("\n\n")[0])
         file = self.work / f"login-{token}"
         self.assertEqual(file.read_text(), "Admin Name\n")
         self.assertEqual(file.stat().st_mode & 0o777, 0o600)
         (self.work / "port").write_text("9843\n")
-        self.assertIn(":9843/#login=", self.launch())
+        self.assertNotIn(":9843", self.launch())
 
-    def test_window_handoff(self):
-        self.env.update(QUERY_STRING="window=1", HTTP_HOST="nas.example:5001")
-        response = self.launch()
-        self.assertIn("frame-ancestors 'self'", response)
-        nonce, ticket = re.search(r":8743/window/([a-f0-9]{64})#login=([a-f0-9]{64})", response).groups()
-        self.assertNotEqual(nonce, ticket)
-        self.assertEqual((self.work / f"frame-{nonce}").read_text(), "5001\n")
-        self.assertNotIn("nas.example", response)
-        self.env["HTTP_HOST"] = "nas.example:5001;*"
-        self.assertIn("403", self.launch())
+    def test_proxy_handoff(self):
+        self.env.pop("HTTPS")
+        self.env.update(HTTP_HOST="nas.example", HTTP_X_FORWARDED_HOST="other.example")
+        for query in ("", "window=1"):
+            self.env["QUERY_STRING"] = query
+            response = self.launch()
+            self.assertNotIn("403 Forbidden", response)
+            self.assertIn("frame-ancestors 'self'", response)
+            self.assertRegex(response, r'location.replace\("/twinsync/#login=[a-f0-9]{64}"\)')
+            self.assertNotIn(".example", response)
+            self.assertNotIn("8743", response)
 
     def test_fail_closed(self):
         self.assertIn("403", self.launch(user=""))
         self.assertIn("403", self.launch(groups="1101 1010"))
         self.assertIn("403", self.launch(user="-u"))
-        (self.work / "port").write_text("8743/other")
-        self.assertIn("403", self.launch())
-        (self.work / "port").unlink()
         self.env.pop("HTTPS")
+        self.assertIn("403", self.launch(user=""))
+        self.assertIn("403", self.launch(groups="100"))
+        self.env["REQUEST_METHOD"] = "POST"
         self.assertIn("403", self.launch())
         self.assertFalse(list(self.work.glob("login-*")))
 
@@ -159,7 +160,11 @@ class Distribution(Workspace):
                 self.assertIn(f'arch="{arch}"', info)
                 self.assertIn(f'version="{entry["version"]}"', info)
                 self.assertEqual(json.load(outer.extractfile("conf/privilege"))["defaults"]["run-as"], "package")
-                service = json.load(outer.extractfile("conf/resource"))["port-config"]["protocol-file"]
+                resources = json.load(outer.extractfile("conf/resource"))
+                service = resources["port-config"]["protocol-file"]
+                proxy, = resources["web-config"]["nginx-static-config"]["enable"]
+                self.assertEqual(proxy["type"], "dsm")
+                self.assertIn('instuninst_restart_services="nginx.service"', info)
                 for script in outer.getmembers():
                     if script.name.startswith("scripts/"):
                         self.assertTrue(script.mode & 0o100)
@@ -167,6 +172,7 @@ class Distribution(Workspace):
                 with tarfile.open(fileobj=io.BytesIO(outer.extractfile("package.tgz").read())) as payload:
                     validate_elf(payload.extractfile("bin/twinsync").read(), machine)
                     self.assertIn(b"8743/tcp", payload.extractfile(service).read())
+                    self.assertIn(b"/twinsync/", payload.extractfile(proxy["relpath"]).read())
                     self.assertTrue(payload.getmember("ui/launch.cgi").mode & 0o100)
                     name = re.search(r'dsmappname="([^"]+)"', info)[1]
                     app = json.load(payload.extractfile("ui/config"))["TwinSync.js"][name]

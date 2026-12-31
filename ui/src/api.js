@@ -1,8 +1,8 @@
-const key = 'photo-sync.session'
-let token = sessionStorage.getItem(key)
+const api = new URL('./api/', location.href)
+let token
 
 export async function request(endpoint, {body, query, headers, signal} = {}) {
-  const url = new URL(`/api/${endpoint}`, location.origin)
+  const url = new URL(endpoint, api)
   if (query) url.search = new URLSearchParams(query)
   const response = await fetch(url, {
     method: body ? 'POST' : 'GET',
@@ -31,7 +31,6 @@ export async function login() {
   if (!ticket) return
   history.replaceState(null, '', location.pathname + location.search)
   token = (await request('login', {body: {token: ticket}})).token
-  sessionStorage.setItem(key, token)
 }
 
 export const act = (action, options) => request('action', {body: {action, ...options}})
@@ -39,7 +38,7 @@ export const act = (action, options) => request('action', {body: {action, ...opt
 export function subscribe(query, receive, disconnected) {
   let socket, timer, closed = false, delay = 1000
   function connect() {
-    const url = new URL('/api/ws', location.origin)
+    const url = new URL('ws', api)
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     url.search = new URLSearchParams(query)
     socket = new WebSocket(url)

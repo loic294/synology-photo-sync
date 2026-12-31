@@ -87,29 +87,21 @@ the package on the NAS.
    give `TwinSync` read/write on only the disposable shares it must synchronize.
    Check inherited ACLs including traversal, rename and delete. No administrator
    group, root execution or shared-folder access is automatically granted.
-2. Allow TCP 8743 (HTTPS/WSS) on each NAS from the other NAS and authorized admin
-   workstations only. The `.sc` entry advertises the default in the DSM firewall;
+2. Allow TCP 8743 (HTTPS/WSS) on each NAS from the other NAS. Browsers do not
+   need access to that port. The `.sc` entry advertises the default in the DSM firewall;
    it does not open the port or configure a router. For a custom port use the
    same value in the service address and firewall rules; check for collisions.
    No public port forwarding. Use direct hostnames reachable from both sides.
-3. Open **DSM via HTTPS** as a member of the local `administrators` group and select
-   TwinSync in the DSM menu. The browser needs to reach that same hostname on the
-   service port. Verify the TwinSync server certificate independently before trusting
-   it; DSM's management certificate is not automatically reused. The generated
-   identity is self-signed for `twinsync.invalid`, so expect a browser certificate
-   mismatch. Compare the browser's SHA-256 certificate fingerprint against
-   `openssl x509 -inform DER -in /var/packages/TwinSync/var/data/identity.der -noout -fingerprint -sha256`
-   obtained independently on the NAS. Do not proceed if verification is unavailable.
-   Verify peer identity
-   via an independent trusted channel at pairing. Never send pairing or login tokens
-   in issue reports. If the handoff expires, relaunch from DSM.
+3. Open DSM as a member of the local `administrators` group and select TwinSync.
+   Use HTTPS at the browser, particularly when pairing. The UI follows DSM's
+   scheme, hostname and port. Plain HTTP does not protect login or pairing
+   data in transit. Verify peer identity via an independent trusted channel.
+   Never send pairing or login tokens in issue reports.
 
 The [DSM desktop app](https://help.synology.com/developer-guide/synology_package/package_tgz/launch_app.html)
-uses DSM's Vue `v-app-window` and loads `ui/launch.cgi` inside it. If the browser
-blocks the embedded service (for example, an untrusted certificate), choose
+uses DSM's Vue `v-app-window` and loads `ui/launch.cgi` inside it. Alternatively choose
 **Open in browser** in the window or visit `/webman/3rdparty/TwinSync/launch.cgi`
-on the DSM HTTPS origin. Verify the certificate as described above.
-The CGI requires HTTPS, runs Synology's
+on the signed-in DSM origin. The CGI runs Synology's
 [authenticate.cgi](https://help.synology.com/developer-guide/integrate_dsm/web_authentication.html)
 with the DSM request environment and compares the user's numeric groups to the local
 `administrators` GID. The menu visibility setting alone is not authorization.
@@ -119,15 +111,25 @@ password bypass. Check the DSM integration first.
 
 Service contract: cwd and `TWINSYNC_DATA` are the absolute path to
 `/var/packages/TwinSync/var/data` (0700, on the package's persistent volume).
-`TWINSYNC_PORT` defaults to 8743. The launcher reads decimal `port` there for
-custom listeners. The CGI creates `login-<64 lowercase hex digits>` with mode
-0600 and DSM username plus newline, then redirects using `#login=<token>`.
-An embedded launch also creates a separate short-lived `frame-<nonce>` grant for
-the DSM HTTPS port. The service permits framing only by that port on the same
-hostname. Standalone pages deny framing. A proxy must preserve the external DSM
-host and port. Reopen the DSM window rather than reloading a consumed grant.
-The service must accept it only once, within 60 seconds. The URL fragment must
-not be logged. Check `service.log` and private `logs/` for startup errors.
+`TWINSYNC_PORT` defaults to 8743 for peer connections. The CGI creates a private
+single-use login ticket valid for 60 seconds, then redirects to `/twinsync/`
+on the same origin. Reopen TwinSync from DSM after a reload or session expiry.
+
+### Reverse proxies (build 0.1.0-3 and later)
+
+The package registers `/twinsync/` through DSM's
+[web-config worker](https://help.synology.com/developer-guide/resource_acquisition/web_config.html).
+DSM nginx forwards only browser routes to the package's `var/ui.sock` Unix
+socket. It strips DSM cookies. The service allows only same-origin framing.
+If the external proxy already forwards the whole host to DSM with WebSocket
+support, no new public port is needed. Otherwise forward `/twinsync/` unchanged
+to **DSM**, including WebSocket upgrades for `/twinsync/api/ws`. Preserve the
+usual `/webman/` routes. Do not proxy the peer port as the UI.
+
+If the launcher returns 403, confirm the DSM administrator login and CGI
+permissions. For 404 on `/twinsync/`, check DSM nginx registration and the
+external proxy path. For 502, check package status, `service.log`, socket
+access and the private `logs/` directory.
 
 ## Upgrade and recovery
 
@@ -154,7 +156,7 @@ On **each** named NAS and target DSM build, with authorization:
 
 - Check catalog selection, install, non-root UID, executable ABI, firewall entry,
   service start/stop/reboot and package-private permissions. Check that the DSM
-  CGI receives HTTPS and authenticated administrator identity, rejects ordinary
+  CGI receives the authenticated administrator identity, rejects ordinary
   users and direct anonymous requests, and that expired/replayed tokens fail.
 - Check UI availability and certificates, ACL allow/deny, creation timestamps,
   live watches and recovery after watcher loss, safe file replacement, trash

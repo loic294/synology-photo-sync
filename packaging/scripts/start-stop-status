@@ -21,6 +21,7 @@ case "${1:-}" in
         case "$TWINSYNC_PORT" in ''|0*|*[!0-9]*) exit 1 ;; esac
         [ "$TWINSYNC_PORT" -ge 1024 ] && [ "$TWINSYNC_PORT" -le 65535 ] || exit 1
         export TWINSYNC_DATA TWINSYNC_PORT
+        export TWINSYNC_UI_SOCKET="${SYNOPKG_PKGVAR:-/var/packages/TwinSync/var}/ui.sock"
         rm -f login-*
         "$bin" </dev/null >service.log 2>&1 &
         echo "$!" >service.pid

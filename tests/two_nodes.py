@@ -37,6 +37,7 @@ class Node:
     def start(self):
         self.proc = subprocess.Popen([os.getenv("TWINSYNC_TEST_BIN","target/debug/twinsync")], env=dict(
             os.environ, TWINSYNC_DATA=str(self.data), TWINSYNC_PORT=str(self.port),
+            TWINSYNC_UI_SOCKET=str(self.data / "ui.sock"),
             TWINSYNC_VOLUME=str(self.share.parent)))
         self.token = ""
         ticket = secrets.token_hex(32)
@@ -68,6 +69,66 @@ class Node:
         return self.api("action", dict(action=action, **params))
 
 
+def proxy_browser(node):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    desktop = f"http://127.0.0.1:{port}"
+    work = node.data
+    proxy = Path("packaging/twinsync.conf").read_text().replace(
+        "/var/packages/TwinSync/var/ui.sock", str(work / "ui.sock"))
+    # Replay two independent authenticated CGI responses through nginx.
+    script = (Path("packaging/ui/launch.cgi").read_text()
+              .replace("/var/packages/TwinSync/var/data", ".")
+              .replace("/usr/syno/synoman/webman/modules/authenticate.cgi", "printf test-admin")
+              .replace("/etc/group", "./groups")
+              .replace('id -un "$user"', 'printf %s "$user"')
+              .replace('id -G "$user"', 'printf 101'))
+    (work / "groups").write_text("administrators:x:101:\n")
+    for query, name in [("window=1","window"), ("","standalone")]:
+        launch = subprocess.check_output(["sh","-c",script], cwd=work, text=True,
+                                          env={"REQUEST_METHOD":"GET","QUERY_STRING":query})
+        headers, html = launch.split("\n\n",1)
+        assert "403" not in headers and "/twinsync/#login=" in html
+        (work / name).write_text(html)
+    (work / "desktop").write_text('<!doctype html><style>v-app-window{display:block;height:700px}</style><body></body>')
+    (work / "nginx.conf").write_text(f"""
+        daemon off; master_process off; pid nginx.pid; error_log stderr;
+        events {{}}
+        http {{
+          access_log off;
+          server {{
+            listen 127.0.0.1:{port};
+            root {work}; default_type text/html;
+            location = / {{ try_files /desktop =404; }}
+            location = /webman/3rdparty/TwinSync/launch.cgi {{
+              if ($arg_window = 1) {{ rewrite ^ /window last; }}
+              rewrite ^ /standalone last;
+            }}
+            location = /window {{ internal; }}
+            location = /standalone {{ internal; }}
+            {proxy}
+            location / {{ return 404; }}
+          }}
+        }}
+    """)
+    server = subprocess.Popen(["nginx","-p",str(work),"-c",str(work / "nginx.conf")])
+    try:
+        def ready():
+            assert server.poll() is None
+            try:
+                with urlopen(desktop, timeout=1) as response:
+                    return response.status == 200
+            except URLError:
+                return False
+        wait(ready, 5)
+        subprocess.run(["node", "ui/test/live.mjs"], check=True, timeout=35,
+                       env=dict(os.environ, TEST_DESKTOP=desktop))
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
+
+
 def exercise(a, b):
     a.action("pair", address=b.address, token=b.invite, coordinator=True)
     wait(lambda: a.api("state")["online"] and b.api("state")["online"])
@@ -88,12 +149,7 @@ def exercise(a, b):
     conflicts = b.api("list?queue=conflicts")
     assert conflicts["total"] == 1, conflicts
     if os.getenv("TWINSYNC_BROWSER_TEST"):
-        ticket = secrets.token_hex(32)
-        nonce = secrets.token_hex(32)
-        (b.data / ("frame-" + nonce)).write_text(f"{a.port}\n")
-        (b.data / ("login-" + ticket)).write_text("test-admin\n")
-        subprocess.run(["node", "ui/test/live.mjs"], check=True, timeout=30,
-                       env=dict(os.environ, TEST_LOGIN=json.dumps([b.address, ticket, nonce, a.address])))
+        proxy_browser(b)
     b.action("resolve", choice="both", ids=[conflicts["items"][0]["id"]])
     wait(lambda: len(list(a.share.glob("conflict*.txt"))) == 2)
     for node in a, b:

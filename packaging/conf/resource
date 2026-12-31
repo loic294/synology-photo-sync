@@ -1,3 +1,8 @@
 {
-  "port-config": { "protocol-file": "port_conf/TwinSync.sc" }
+  "port-config": { "protocol-file": "port_conf/TwinSync.sc" },
+  "web-config": {
+    "nginx-static-config": {
+      "enable": [{ "type": "dsm", "relpath": "twinsync.conf" }]
+    }
+  }
 }

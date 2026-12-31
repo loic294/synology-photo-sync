@@ -71,8 +71,17 @@ async fn main() -> Result<()> {
     engine::start(app.clone());
     network::start(app.clone());
     info!(port, "Starting TwinSync");
-    axum_server::bind_rustls(std::net::SocketAddr::from(([0, 0, 0, 0], port)), tls)
-        .serve(api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .await?;
+    let peer = axum_server::bind_rustls(std::net::SocketAddr::from(([0, 0, 0, 0], port)), tls)
+        .serve(
+            api::router(app.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        );
+    if let Some(path) = std::env::var_os("TWINSYNC_UI_SOCKET") {
+        tokio::select! {
+            result=peer=>result?,
+            result=api::serve_desktop(app,path.into())=>result?,
+        }
+    } else {
+        peer.await?;
+    }
     Ok(())
 }
