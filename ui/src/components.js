@@ -128,16 +128,13 @@ class FilePreview extends HTMLElement {
       const blob = await request('preview', {
         query: {root, path, side},
         signal: this.controller.signal,
-        headers: this.video ? {Range: 'bytes=0-2097151'} : {},
       })
       if (!this.isConnected) return
-      const media = document.createElement(this.video ? 'video' : 'img')
+      const media = document.createElement('img')
       media.alt = ''
-      media.muted = true
-      media.playsInline = true
-      media.onloadeddata = media.onload = () => this.replaceChildren(media)
+      media.onload = () => this.replaceChildren(media)
       this.url = URL.createObjectURL(blob)
-      media.src = this.url + (this.video ? '#t=0.1' : '')
+      media.src = this.url
     } catch {
       // Unsupported formats, offline peers and canceled loads retain the file icon.
     }

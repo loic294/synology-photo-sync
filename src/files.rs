@@ -432,12 +432,49 @@ pub fn recycle(root: &Path, id: &str) -> Result<()> {
     op.journal.unlink(false)
 }
 
-pub fn preview(root: &Path, path: &str, limit: usize) -> Result<Vec<u8>> {
-    let file = Slot::mapped(root, path)?.open(libc::O_RDONLY)?;
+pub fn preview_source(root: &Path, path: &str) -> Result<(File, Option<File>)> {
+    let source = Slot::mapped(root, path)?;
+    let file = source.open(libc::O_RDONLY)?;
     ensure!(file.metadata()?.is_file(), "Expected regular media file");
-    let mut bytes = Vec::new();
-    file.take(limit as u64).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    let modified = file.metadata()?.modified()?;
+    // Only inspect known DSM sidecars after opening the original with the
+    // normal mapping checks. Never follow symlinks into another directory.
+    let sidecar = || -> Result<Option<File>> {
+        let ea = Slot::at(source.parent, "@eaDir")?.open(libc::O_DIRECTORY)?;
+        let folder = Slot {
+            parent: ea,
+            name: source.name,
+        }
+        .open(libc::O_DIRECTORY)?;
+        for name in [
+            "SYNOPHOTO_THUMB_SM.jpg",
+            "SYNOPHOTO_THUMB_M.jpg",
+            "SYNOVIDEO_VIDEO_SCREENSHOT.jpg",
+            "SYNOFILE_THUMB_M.jpg",
+            "SYNOPHOTO_THUMB_S.jpg",
+        ] {
+            if let Some(thumb) = Slot::at(folder.try_clone()?, name)?.existing()? {
+                let meta = thumb.metadata()?;
+                if meta.is_file() && meta.len() > 0 && meta.modified()? >= modified {
+                    return Ok(Some(thumb));
+                }
+            }
+        }
+        Ok(None)
+    };
+    let cached = match sidecar() {
+        Ok(value) => value,
+        Err(error) => {
+            if error
+                .downcast_ref::<io::Error>()
+                .is_none_or(|e| e.kind() != io::ErrorKind::NotFound)
+            {
+                tracing::debug!("DSM thumbnail unavailable: {error:#}");
+            }
+            None
+        }
+    };
+    Ok((file, cached))
 }
 
 pub fn read(root: &Path, entry: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {

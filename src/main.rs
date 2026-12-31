@@ -20,6 +20,7 @@ mod progress;
 mod store;
 #[cfg(test)]
 mod tests;
+mod thumbnail;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};

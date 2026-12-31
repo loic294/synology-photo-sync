@@ -163,6 +163,7 @@ test('conflict details, lazy thumbnails, paged selection and 1,001 decisions', a
   await fits()
   await action('conflicts')
   await page.waitForSelector('.version img')
+  assert.equal(await page.locator('.version img').first().evaluate(img => getComputedStyle(img).objectFit),'contain')
   assert.deepEqual(await page.locator('.badge').allTextContents(),['Larger','Newer'])
   assert.equal(await page.locator('.different').count(),6)
   assert.ok(requests.filter(p => p === '/api/preview').length < 50)

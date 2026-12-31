@@ -119,8 +119,13 @@ from loopback with the private `diagnostics.token` as a bearer credential.
 Verify the service certificate; do not log or share the token. Results are
 newest first, up to 1,000 matching lines from the latest 256 KiB.
 
-Known limitations: previews use a bounded media prefix and browser decoding;
-unsupported or large media may show an icon. An inaccessible folder or a
+Previews are generated on the NAS holding the file. Only a complete JPEG up
+to 192 pixels on its longest edge and 16 KiB is returned. TwinSync prefers
+current DSM thumbnails, otherwise it downsizes supported photos locally or
+extracts a video frame if FFmpeg is installed. Unsupported media shows an icon;
+preview requests never fall back to streaming the original file.
+
+Known limitations: an inaccessible folder or a
 filesystem without safe atomic rename support can require manual intervention.
 Use **Queues** to inspect and restart failed work. Removing queued work does
 not undo completed writes or permanently exclude files from subsequent scans.

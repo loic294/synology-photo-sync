@@ -132,7 +132,7 @@ page-controls {margin-left:auto; font-size:13px}
 .transfer {min-width:min(100%,180px)}
 .transfer small {margin-top:6px}
 file-preview {display:grid; place-items:center; width:46px; aspect-ratio:1; flex:none; background:#edf3f8; color:#66829a; border-radius:5px; overflow:hidden}
-file-preview img,file-preview video {width:100%; height:100%; object-fit:cover; min-height:0}
+file-preview img {width:100%; height:100%; object-fit:contain; min-height:0; min-width:0}
 .split {display:grid; grid-template-columns:minmax(200px,32%) minmax(0,1fr); align-items:start}
 .conflict-list {overflow:auto; max-height:calc(100dvh - 220px)}
 .conflict-row {padding:0 12px}

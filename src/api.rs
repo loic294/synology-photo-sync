@@ -397,18 +397,18 @@ async fn peer(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Respo
             let _guard = a.gate.read().await;
             let c = a.config()?;
             ensure!(v["epoch"] == c.epoch && !c.frozen, "Stale coordinator");
+            if matches!(op, "thumbnail" | "preview") {
+                let bytes = media(&a, &c, &v).await?;
+                return Ok(json!({"mime":"image/jpeg","data":B64.encode(bytes)}));
+            }
             if c.active() {
                 return match op {
                     "settings" => Ok(json!({"roots":c.roots,"ignore":c.ignore})),
                     "state" => snapshot(&a, 1 - c.side),
                     "list" => items(&a, 1 - c.side, serde_json::from_value(v["query"].clone())?),
                     "resolve" => engine::resolve(&a, &c, 1 - c.side, &v),
-                    "preview" => media(&a, &c, &v),
                     _ => anyhow::bail!("Coordinator-only operation"),
                 };
-            }
-            if op == "preview" {
-                return media(&a, &c, &v);
             }
             if op == "validate" {
                 return validate(&a, text(&v, "path")?);
@@ -824,48 +824,37 @@ async fn list(State(a): State<App>, h: HeaderMap, Query(q): Query<View>) -> Resp
         .await,
     )
 }
-fn media(a: &App, c: &Config, v: &Value) -> Result<Value> {
+async fn media(a: &App, c: &Config, v: &Value) -> Result<Vec<u8>> {
     let root = &c.root(text(v, "root")?)?.paths[c.side];
     let path = text(v, "path")?;
-    let mime = match path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
-        "webm" => "video/webm",
-        _ => anyhow::bail!("Unsupported preview"),
-    };
     allowed(a, root, &volumes()?)?;
-    let limit = if mime.starts_with("video/") {
-        2 * 1024 * 1024
-    } else {
-        8 * 1024 * 1024
-    };
-    Ok(json!({"mime":mime,"data":B64.encode(files::preview(root,path,limit)?)}))
+    thumbnail::generate(root.clone(), path.into()).await
 }
 async fn preview(State(a): State<App>, h: HeaderMap, Query(mut v): Query<Value>) -> Response {
     let result: Result<_> = async {
         session(&a, bearer(&h))?;
-        v["op"] = json!("preview");
-        let r = if v["side"] == "remote" {
-            rpc(&a, v).await?
+        // A distinct operation prevents an older peer from returning original media.
+        v["op"] = json!("thumbnail");
+        let bytes = if v["side"] == "remote" {
+            let r = rpc(&a, v).await?;
+            ensure!(r["mime"] == "image/jpeg", "Invalid preview type");
+            B64.decode(text(&r, "data")?)?
         } else {
-            media(&a, &a.config()?, &v)?
+            media(&a, &a.config()?, &v).await?
         };
+        ensure!(
+            bytes.len() <= thumbnail::MAX_BYTES
+                && bytes.starts_with(&[0xff, 0xd8])
+                && bytes.ends_with(&[0xff, 0xd9]),
+            "Invalid thumbnail"
+        );
         Ok((
             [
-                ("content-type", text(&r, "mime")?.to_string()),
-                ("x-content-type-options", "nosniff".into()),
+                ("content-type", "image/jpeg"),
+                ("x-content-type-options", "nosniff"),
+                ("cache-control", "private, no-store"),
             ],
-            B64.decode(text(&r, "data")?)?,
+            bytes,
         )
             .into_response())
     }
