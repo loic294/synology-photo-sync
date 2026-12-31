@@ -175,9 +175,11 @@ dialog::backdrop {background:#132a4266}
 .wizard {background:white; border:1px solid var(--line); border-radius:10px; padding:clamp(18px,4vw,32px); box-shadow:0 6px 24px #1f466610}
 .steps {display:flex; gap:10px; align-items:center; color:var(--muted); margin-bottom:23px}
 .steps [aria-current] {color:var(--blue)}
+.steps button {text-decoration:underline; text-underline-offset:3px}
 .wizard h1 {margin-bottom:8px}
 .wizard form {margin-top:20px}
 .wizard form .primary {width:100%; min-height:40px}
+.wizard .actions .primary {flex:1; width:auto}
 .ticket {background:var(--surface); border-radius:6px; color:var(--ink); margin-top:16px; padding:14px}
 .ticket p {margin:7px 0}
 .error,[role=alert] {color:var(--red)}

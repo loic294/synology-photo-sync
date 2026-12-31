@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 DIST = ROOT / "dist"
 TARGETS = {"r1000": ("x86_64", 62), "rtd1296": ("aarch64", 183)}
-BUILD = 6
+BUILD = 7
 DESCRIPTION = "Bidirectional folder synchronization between two Synology NAS."
 
 

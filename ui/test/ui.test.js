@@ -108,7 +108,7 @@ test('setup, pairing and mapping via the shared-folder browser', async t => {
   await page.fill('[name=address]','http://100.64.0.2:8743')
   await page.fill('[name=token]','other')
   assert.equal(await page.inputValue('#pair [name=address]'),'https://100.64.0.2:8743')
-  await page.click('#pair button')
+  await page.locator('#pair').getByRole('button',{name:'Pair devices'}).click()
   await action('add')
   await action('browse')
   await action('open')
@@ -122,6 +122,26 @@ test('setup, pairing and mapping via the shared-folder browser', async t => {
     {action:'pair',address:'https://100.64.0.2:8743',token:'other',coordinator:true},
     {action:'root',local:'/volume1/Photos',remote:'/volume1/Pictures',hours:24},
   ])
+})
+
+test('edit saved NAS details from pairing without submitting the peer form', async t => {
+  const {page,actions,fits} = await open(t,{
+    paired:false, name:'Wrong', address:'https://wrong.test:9843', port:9843,
+  },390)
+  await page.getByRole('button',{name:'Back',exact:true}).click()
+  assert.equal(await page.inputValue('#setup [name=name]'),'Wrong')
+  assert.equal(await page.inputValue('#setup [name=address]'),'https://wrong.test:9843')
+  assert.equal(await page.inputValue('#setup [name=port]'),'9843')
+  assert.deepEqual(actions,[])
+  await page.fill('#setup [name=name]','Studio')
+  await page.fill('#setup [name=address]','https://studio.test:8743')
+  await page.getByRole('button',{name:'Continue'}).click()
+  await page.waitForSelector('#pair')
+  await fits()
+  await page.getByRole('button',{name:'1. This NAS'}).click()
+  assert.equal(await page.inputValue('#setup [name=name]'),'Studio')
+  assert.equal(await page.inputValue('#setup [name=address]'),'https://studio.test:8743')
+  assert.deepEqual(actions,[{action:'setup',name:'Studio',address:'https://studio.test:8743',port:8743}])
 })
 
 test('conflict details, lazy thumbnails, paged selection and 1,001 decisions', async t => {

@@ -88,7 +88,8 @@ function nasAddress(label, value = '') {
 export function wizard(app, state, onPair, ticket = '', address = state.address || '', setup = !state.name) {
   app.innerHTML = `<div class="setup"><div class="brand">${icon('CloudSync',31)} TwinSync</div>
     <section class="wizard"><div class="steps">
-      <strong ${setup ? 'aria-current="step"' : ''}>1. This NAS</strong>
+      ${setup ? '<strong aria-current="step">1. This NAS</strong>' :
+        '<button type="button" data-action="edit-setup">1. This NAS</button>'}
       ${icon('ChevronRight')}<strong ${setup ? '' : 'aria-current="step"'}>2. Pair devices</strong></div>
       ${setup ? `
         <h1>Set up this NAS</h1><p>Start here on both devices. Use the address the other NAS can reach.</p>
@@ -110,11 +111,17 @@ export function wizard(app, state, onPair, ticket = '', address = state.address 
           <label>Coordinator<select class="select" name="coordinator">
             <option value="true">This NAS (${esc(state.name)})</option><option value="false">Other NAS</option></select></label>
           <p>The coordinator manages mappings, schedules and queues.</p>
-          <p role="alert"></p>${submit('Pair devices')}</form>`}
+          <p role="alert"></p>
+          <div class="actions">${btn('edit-setup','Back','ArrowLeft')}${submit('Pair devices')}</div></form>`}
     </section></div>`
   const form = app.querySelector('form')
-  const regenerate = app.querySelector('[data-action=regenerate]')
-  if (regenerate) regenerate.onclick = () => wizard(app, state, onPair, '', address, true)
+  for (const button of app.querySelectorAll('[data-action=edit-setup], [data-action=regenerate]')) {
+    button.onclick = () => {
+      if (form.ariaBusy === 'true') return
+      wizard(app, state, onPair, '', address, true)
+      app.querySelector('#setup [name=name]').focus()
+    }
+  }
   const field = form.elements.address
   function normalizeAddress() {
     field.value = field.value.trim().replace(/^http:\/\//i,'https://')

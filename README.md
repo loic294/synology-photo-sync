@@ -36,6 +36,8 @@ Do not lower DSM's trust settings.
 2. Copy the second NAS's one-use invitation to the first over a trusted channel.
    Invitations expire after ten minutes. Enter the second address on the first
    NAS, select the coordinator and pair once. The token includes the TLS identity.
+   Before pairing, select **Back** or **1. This NAS** to correct the saved name,
+   address or port. **Continue** saves the changes and issues a fresh token.
 3. On the coordinator, map two existing writable directories. Initial sync merges
    missing files in both directions. Same-path differences require review.
    New changes are detected by filesystem watches; the default reconciliation
