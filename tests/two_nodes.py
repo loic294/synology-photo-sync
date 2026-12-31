@@ -228,6 +228,9 @@ def exercise(a, b):
     b.share.mkdir()
     for n, body in [(a, "alpha"), (b, "beta")]:
         (n.share / "conflict.txt").write_text(body)
+    # The initial matching file has exactly the same creation timestamp on both sides.
+    (a.share / "identical").write_text("same")
+    os.link(a.share / "identical", b.share / "identical")
     (a.share / "album").mkdir()
     (a.share / "album/empty").mkdir()
     payload = os.urandom(9_500_000)
@@ -238,6 +241,9 @@ def exercise(a, b):
     wait(lambda: (b.share / "album/file.bin").exists() and (a.share / "other.txt").exists())
     assert (b.share / "album/file.bin").read_bytes() == payload
     wait(lambda: (b.share / "album/empty").is_dir())
+    wait(lambda: a.api("state")["roots"][0]["done"] == 3)
+    status = b.api("state")["roots"][0]
+    assert (status["done"],status["syncing"],status["conflicts"]) == (3,0,1),status
     conflicts = b.api("list?queue=conflicts")
     assert conflicts["total"] == 1, conflicts
     if os.getenv("TWINSYNC_BROWSER_TEST"):
@@ -290,12 +296,14 @@ def exercise(a, b):
     (a.share / "included").write_text("included")
     wait(lambda: (b.share / "included").exists())
     assert not (b.share / "hidden.TMP").exists()
+    wait(lambda: a.api("state")["roots"][0]["done"] == 7)
     a.action("verify", root=root)
     wait(lambda: not any(q["active"] for q in a.api("state")["roots"][0]["queues"]))
     a.action("handover")
     wait(lambda: b.api("state")["coordinator"] and b.api("state")["online"])
     (b.share / "new.txt").write_text("coordinator")
     wait(lambda: (a.share / "new.txt").exists())
+    wait(lambda: b.api("state")["roots"][0]["done"] == 8)
     assert b.api("list?queue=conflicts")["total"] == 0
 
 

@@ -107,6 +107,25 @@ impl App {
         CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,result TEXT);
         CREATE TABLE IF NOT EXISTS dirty(seq INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT,path TEXT,UNIQUE(root,path));
         CREATE TABLE IF NOT EXISTS history(root TEXT,kind TEXT,done INTEGER,PRIMARY KEY(root,kind));
+        CREATE TABLE IF NOT EXISTS completed_files(root TEXT, path TEXT, PRIMARY KEY(root,path));
+        CREATE TABLE IF NOT EXISTS completed_counts(root TEXT PRIMARY KEY, files INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS count_completed AFTER INSERT ON completed_files BEGIN
+            INSERT INTO completed_counts VALUES(new.root,1)
+                ON CONFLICT(root) DO UPDATE SET files=files+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS uncount_completed AFTER DELETE ON completed_files BEGIN
+            UPDATE completed_counts SET files=files-1 WHERE root=old.root;
+        END;
+        CREATE TRIGGER IF NOT EXISTS pending_file AFTER INSERT ON jobs
+            WHEN new.kind IN ('sync','conflicts') BEGIN
+            DELETE FROM completed_files WHERE root=new.root AND path=new.path;
+        END;
+        CREATE TRIGGER IF NOT EXISTS retired_file AFTER DELETE ON pairs BEGIN
+            DELETE FROM completed_files WHERE root=old.root AND path=old.path;
+        END;
+        CREATE INDEX IF NOT EXISTS syncing_by_root ON jobs(root)
+            WHERE kind='sync' AND (json_extract(body,'$.versions[0].dir')=0
+                OR json_extract(body,'$.versions[1].dir')=0);
         UPDATE jobs SET status='ready' WHERE status='running';")?;
         index::init(&db)?;
         let config = match get(&db, "config")? {
@@ -350,10 +369,33 @@ pub fn claim(db: &mut Connection, kind: &str) -> Result<Option<Job>> {
     tx.commit()?;
     Ok(next)
 }
+pub fn file_counts(db: &Connection, root: &str) -> Result<(u64, u64)> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT files FROM completed_counts WHERE root=?1),0),
+                (SELECT count(*) FROM jobs WHERE root=?1 AND kind='sync' AND
+                (json_extract(body,'$.versions[0].dir')=0 OR json_extract(body,'$.versions[1].dir')=0))",
+        [root],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
 pub fn finish(db: &mut Connection, j: &Job) -> Result<()> {
     let tx = db.transaction()?;
     tx.execute("DELETE FROM jobs WHERE id=? AND again=0", [&j.id])?;
     tx.execute("UPDATE jobs SET again=0,status='ready' WHERE id=?", [&j.id])?;
+    if j.kind == "sync" {
+        let source = j.body["source"].as_u64().unwrap_or(0) as usize;
+        if j.body["versions"][source]["dir"] == false {
+            let path = j.body["to"]
+                .as_str()
+                .filter(|_| j.body["action"] == "move")
+                .unwrap_or(&j.path);
+            tx.execute(
+                "INSERT OR IGNORE INTO completed_files(root,path) VALUES(?,?)",
+                (&j.root, path),
+            )?;
+        }
+    }
     tx.execute(
         "INSERT INTO history VALUES(?,?,1) ON CONFLICT(root,kind) DO UPDATE SET done=done+1",
         (&j.root, &j.kind),

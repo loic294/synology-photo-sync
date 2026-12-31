@@ -2,10 +2,7 @@ import {basename, btn, bytes, comparison, empty, esc, icon, meter, number, previ
 
 const count = (roots, key) => roots.reduce((sum, root) => sum + root[key], 0)
 const conflicts = roots => count(roots, 'conflicts')
-const pending = root => {
-  const sync = root.queues.find(q => q.name === 'sync')
-  return sync ? Math.max(0, sync.total - sync.done) : 0
-}
+const pending = root => root.syncing ?? Math.max(0,root.total - root.done)
 const rootName = root => basename(root.local)
 const disabled = condition => condition ? 'disabled' : ''
 const rootID = root => `data-root="${esc(root.id)}"`
@@ -50,7 +47,7 @@ function status(roots, state, scoped = false) {
     <small>${side} · ${number(count(roots, key))} files</small></div></div>`
   return `<section class="status-card" style="color:var(--${tone})">
     ${icon(glyph,48)}<div><strong>${label}</strong>
-    <small>${number(active)} active queues · ${number(syncing)} transfers remaining</small></div>
+    <small>${number(done)} of ${number(total)} files synced · ${number(syncing)} remaining</small></div>
     ${syncing ? meter(done,total,'Sync progress') : ''}
   </section><section class="summary">
     <div class="connection">

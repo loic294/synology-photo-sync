@@ -57,6 +57,12 @@ Do not lower DSM's trust settings.
    Coordinator handover requires both instances online; never force a second
    coordinator during an outage.
 
+**Home** sums each folder's current run. **Completed** counts each matching
+file path once, including files that were already identical. **Syncing** counts
+queued and running file actions, not directories or scan jobs. Conflicts are
+separate. A scheduled scan resets only its folder's completed count. Manual
+checks, reconnections and restarts do not start a new counting period.
+
 **Queues** shows progress in files. Scans count each copy on each NAS, while
 checks count each relative file path once. Folder discovery shows how many files
 it has found until the total is known. **Syncing** shows bytes transferred per file.

@@ -341,15 +341,29 @@ async fn scan(app: &App, j: &Job) -> Result<()> {
     };
     let (a, b) = tokio::try_join!(fetch(0), fetch(1))?;
     app.checkpoint(&j.root)?;
-    if a.is_none() && b.is_none() {
-        return Ok(());
-    }
     let mut db = app.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if get(&tx, &generation)? != before
         || get(&tx, &format!("dir:{}:{}", j.root, j.path))?.as_deref() != Some(&mask.to_string())
     {
         enqueue(&tx, &j.root, "files", &j.path, &j.body)?;
+        tx.commit()?;
+        return Ok(());
+    }
+    if a.is_none() && b.is_none() {
+        // Both manifests were confirmed unchanged. Reuse the last comparison,
+        // including after a scheduled reset, without requesting either list again.
+        tx.execute(
+            "INSERT OR IGNORE INTO completed_files(root,path)
+             SELECT p.root,p.path FROM pairs p
+             WHERE p.root=? AND p.parent=? AND p.a=p.base AND p.b IS NOT NULL
+               AND json_extract(p.a,'$.dir')=0
+               AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.root=p.root
+                   AND j.path=p.path AND j.kind IN ('sync','conflicts'))
+               AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.root=p.root
+                   AND j.path=p.parent AND j.kind='check')",
+            (&j.root, &j.path),
+        )?;
         tx.commit()?;
         return Ok(());
     }
@@ -461,6 +475,17 @@ fn check(app: &App, j: &Job) -> Result<()> {
         }
         match decision {
             None => {
+                if a.as_ref().is_some_and(|entry| !entry.dir) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO completed_files(root,path) VALUES(?,?)",
+                        (&j.root, &path),
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM completed_files WHERE root=? AND path=?",
+                        (&j.root, &path),
+                    )?;
+                }
                 tx.execute(
                     "UPDATE pairs SET base=a WHERE root=? AND path=?",
                     (&j.root, &path),
@@ -1004,9 +1029,9 @@ async fn flush(app: &App) -> Result<()> {
     }
     Ok(())
 }
-fn schedule(app: &App, force: bool) -> Result<Duration> {
+pub(crate) fn schedule(app: &App, force: bool) -> Result<Duration> {
     let c = app.config()?;
-    let db = app.db()?;
+    let mut db = app.db()?;
     let mut wait = 86400;
     db.execute("DELETE FROM pages WHERE stamp<?", [now() - 86400])?;
     if c.active() {
@@ -1019,10 +1044,16 @@ fn schedule(app: &App, force: bool) -> Result<Duration> {
                 .unwrap_or_default()
                 .parse::<i64>()
                 .unwrap_or(0);
-            if force || next <= now() {
-                enqueue(&db, &root.id, "folders", "", &json!(false))?;
-                next = now() + root.hours as i64 * 3600;
-                put(&db, &key, &next.to_string())?;
+            let due = next <= now();
+            if force || due {
+                let tx = db.transaction()?;
+                if due {
+                    tx.execute("DELETE FROM completed_files WHERE root=?", [&root.id])?;
+                    next = now() + root.hours as i64 * 3600;
+                    put(&tx, &key, &next.to_string())?;
+                }
+                enqueue(&tx, &root.id, "folders", "", &json!(false))?;
+                tx.commit()?;
                 app.signal(&root.id);
             }
             wait = wait.min((next - now()).max(1));

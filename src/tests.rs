@@ -128,6 +128,57 @@ fn paused_root_skips_all_queues_and_retains_conflicts_and_dirty_events() -> Resu
 }
 
 #[test]
+fn file_progress_is_unique_and_resets_only_for_due_roots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::open(dir.path().to_owned())?;
+    let mut c = app.config()?;
+    c.peer = Some(Peer {
+        name: "peer".into(),
+        address: "https://peer:8743".into(),
+        cert: String::new(),
+        key: String::new(),
+    });
+    for id in ["first", "second"] {
+        c.roots.push(Root {
+            id: id.into(),
+            paths: ["/a".into(), "/b".into()],
+            hours: 24,
+            paused: false,
+        });
+    }
+    app.save(&c)?;
+    engine::schedule(&app, true)?;
+    let mut db = app.db()?;
+    let body = json!({"versions":[file("a"),null],"source":0,"action":"create"});
+    for root in ["first", "second"] {
+        for path in ["one", "two", "one"] {
+            enqueue(&db, root, "sync", path, &body)?;
+            assert_eq!(file_counts(&db, root)?.1, 1);
+            let job = claim(&mut db, "sync")?.unwrap();
+            assert_eq!(file_counts(&db, root)?.1, 1);
+            finish(&mut db, &job)?;
+        }
+        assert_eq!(file_counts(&db, root)?, (2, 0));
+    }
+    enqueue(&db, "second", "conflicts", "one", &body)?;
+    enqueue(
+        &db,
+        "second",
+        "sync",
+        "folder",
+        &json!({"versions":[null,{"dir":true}],"source":1}),
+    )?;
+    assert_eq!(file_counts(&db, "second")?, (1, 0));
+    engine::schedule(&app, true)?;
+    assert_eq!(file_counts(&db, "first")?, (2, 0));
+    put(&db, "next:first", "1")?;
+    engine::schedule(&app, false)?;
+    assert_eq!(file_counts(&db, "first")?, (0, 0));
+    assert_eq!(file_counts(&db, "second")?, (1, 0));
+    Ok(())
+}
+
+#[test]
 fn restart_recovers_in_flight_work_and_preserves_path_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = App::open(dir.path().to_owned())?;

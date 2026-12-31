@@ -16,6 +16,7 @@ const TABLES: &[(&str, &str, &str)] = &[
         "key,value",
         "key GLOB 'dir:*' OR key GLOB 'next:*'",
     ),
+    ("completed_files", "root,path", "1"),
 ];
 const PAGE_ROWS: usize = 1000;
 const PAGE_BYTES: usize = 512 * 1024;
@@ -93,7 +94,10 @@ async fn transfer(app: &App, mut c: Config) -> Result<Value> {
             send_page(app, &c, 0, &header).await?;
         }
         let mut n = 1u64;
-        for table in 0..TABLES.len() {
+        for (table, &(name, _, _)) in TABLES.iter().enumerate() {
+            if name == "completed_files" && status["fileCounts"] != true {
+                continue;
+            }
             let mut cursor = None;
             loop {
                 let Some(part) = page(&app.db()?, table, &mut cursor)? else {
@@ -244,7 +248,7 @@ fn receive_locked(app: &App, v: Value) -> Result<Value> {
         r.get(0)
     })?;
     match phase {
-        "status" => Ok(json!({"next":next})),
+        "status" => Ok(json!({"next":next,"fileCounts":true})),
         "page" => {
             ensure!(v["n"] == next, "Out-of-order handover page");
             let body = text(&v, "body")?;
@@ -341,6 +345,7 @@ mod tests {
                                 INSERT INTO pairs SELECT 'r',x,'',json_object('dir',0,'path','left'),json_object('dir',0,'path','right'),NULL FROM paths;
                                 INSERT INTO jobs VALUES(91,'id','r','conflicts','p','{}','manual',7,'error',0);
                                 INSERT INTO history VALUES('r','files',9);
+                                INSERT INTO completed_files VALUES('r','1');
                                 INSERT INTO marks VALUES('r','p',0,'digest');
                                 INSERT INTO settings VALUES('dir:r','2'),('next:r','100'),('private','source');")?;
         let mut n = 1;
@@ -356,7 +361,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 7);
+        assert_eq!(n, 8);
         let mut finish = json!({"side":0,"epoch":3,"phase":"commit","count":n,"digest":"wrong"});
         assert!(receive(&app, finish.clone()).await.is_err());
         assert!(app.config()?.frozen);
@@ -374,6 +379,7 @@ mod tests {
         assert_eq!(c.side, 1);
         assert_eq!(c.roots[0].paths[1], Path::new("/right"));
         assert_eq!(c.ignore, ["*.bak"]);
+        assert_eq!(file_counts(&db, "r")?, (1, 0));
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM pairs WHERE json_extract(a,'$.path')='left' AND json_extract(b,'$.path')='right' AND base IS NULL",

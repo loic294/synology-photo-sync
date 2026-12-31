@@ -13,7 +13,7 @@ function fixture() {
     port:8743, ignore:['*.tmp'],
     roots:[{
       id:'root-1', local:'/volume1/Photos', remote:'/volume1/Pictures', hours:24,
-      files:1234, remoteFiles:1233, total:1500, done:499, conflicts:1001,
+      files:1234, remoteFiles:1233, total:502, done:499, syncing:3, conflicts:1001,
       queues:['folders','files','check','sync','conflicts'].map(name => ({
         name, total: name === 'conflicts' ? 1001 : 10, done:0, active:name === 'sync' ? 2 : 0,
       })),
@@ -107,6 +107,19 @@ async function open(t, overrides = {}, width = 1200) {
   }
   return {page, actions, requests, subscriptions, action, confirm, fits, state, push: data => socket.send(JSON.stringify(data))}
 }
+
+test('Home sums current file counts and each folder shows only its own run', async t => {
+  const first=fixture().roots[0]
+  const second={...first,id:'root-2',local:'/volume1/Movies',done:600,total:605,syncing:5}
+  const {page,action} = await open(t,{roots:[first,second]})
+  const card=page.locator('.status-card')
+  assert.match(await card.innerText(),/1,099 of 1,107 files synced · 8 remaining/)
+  assert.deepEqual(await page.locator('.totals b').allTextContents(),['1,099','8','2,002'])
+  assert.equal(await card.locator('progress').getAttribute('value'),'1099')
+  await action('folder')
+  assert.match(await card.innerText(),/499 of 502 files synced · 3 remaining/)
+  assert.deepEqual(await page.locator('.totals b').allTextContents(),['499','3','1,001'])
+})
 
 test('setup, pairing and mapping via the shared-folder browser', async t => {
   const {page,action,actions,fits,confirm} = await open(t,{paired:false,name:'',peer:''},390)

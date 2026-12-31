@@ -635,7 +635,14 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
                     let r = c.root(existing)?;
                     ensure!(!r.paused, "Restart this folder before editing its mapping");
                     if r.paths == paths {
-                        id = r.id.clone()
+                        id = r.id.clone();
+                        if hours != r.hours {
+                            put(
+                                &a.db()?,
+                                &format!("next:{id}"),
+                                &(now() + hours as i64 * 3600).to_string(),
+                            )?;
+                        }
                     }
                     c.roots.retain(|r| r.id != existing);
                 }
@@ -648,7 +655,11 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
                     }
                 }
                 if let Some(old) = v["id"].as_str().filter(|s| *s != id) {
-                    a.db()?.execute("DELETE FROM jobs WHERE root=?", [old])?;
+                    let mut db = a.db()?;
+                    let tx = db.transaction()?;
+                    tx.execute("DELETE FROM jobs WHERE root=?", [old])?;
+                    tx.execute("DELETE FROM completed_files WHERE root=?", [old])?;
+                    tx.commit()?;
                 }
                 c.roots.push(Root {
                     id,
@@ -720,7 +731,13 @@ fn snapshot(a: &App, side: usize) -> Result<Value> {
             queues.push(json!({"name":kind,"total":pending+done,"done":done,"active":active,"failed":failed}));
         }
         let counts = [x, y];
-        roots.push(json!({"id":r.id,"paused":r.paused,"local":r.paths[side],"remote":r.paths[1-side],"hours":r.hours,"files":counts[side],"remoteFiles":counts[1-side],"total":queues[3]["total"],"done":queues[3]["done"],"conflicts":queues[4]["total"],"queues":queues}));
+        let (done, syncing) = file_counts(&db, &r.id)?;
+        roots.push(json!({
+            "id":r.id,"paused":r.paused,"local":r.paths[side],"remote":r.paths[1-side],
+            "hours":r.hours,"files":counts[side],"remoteFiles":counts[1-side],
+            "total":done+syncing,"done":done,"syncing":syncing,
+            "conflicts":queues[4]["total"],"queues":queues
+        }));
     }
     let peer = c.peer.as_ref().map(|p| p.name.as_str()).unwrap_or("");
     let address = if side == c.side {
