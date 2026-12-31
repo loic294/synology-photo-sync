@@ -101,8 +101,10 @@ the package on the NAS.
 The [DSM desktop app](https://help.synology.com/developer-guide/synology_package/package_tgz/launch_app.html)
 and **Open in browser** both load `/twinsync/` directly on the signed-in DSM
 origin from build 0.1.0-4. The old launcher URL redirects there. The UI requests
-the current DSM anti-forgery token from `SYNO.API.Auth` and sends it to the
-local sign-in endpoint. The package's `bin/check-admin` runs Synology's
+the current DSM anti-forgery token from `SYNO.API.Auth`, falling back to
+`/webman/login.cgi?enable_syno_token=yes` when the API does not issue one.
+It sends the token only in the `X-Syno-Token` header to the local sign-in
+endpoint. The package's `bin/check-admin` runs Synology's
 [authenticate.cgi](https://help.synology.com/developer-guide/integrate_dsm/web_authentication.html)
 with the DSM request environment and compares the user's numeric groups to the local
 `administrators` GID. The menu visibility setting alone is not authorization.
@@ -128,7 +130,11 @@ usual `/webman/` and `/webapi/` routes. Do not proxy the peer port as the UI.
 
 For a sign-in error, log into DSM on the same hostname. `DSM-11` means the
 DSM session validator failed, `DSM-12` means local group verification failed,
-and `DSM-13` means the account is not an administrator. For 404 on `/twinsync/`, check DSM nginx registration and the
+and `DSM-13` means the account is not an administrator. `DSM-14` means neither
+DSM endpoint issued a token; `DSM-15` means the proxy did not deliver the
+token header; `DSM-16` means the package cannot execute DSM's validator.
+Share only the error code, not raw browser captures containing cookies.
+For 404 on `/twinsync/`, check DSM nginx registration and the
 external proxy path. For 502, check package status, `service.log`, socket
 access and the private `logs/` directory.
 

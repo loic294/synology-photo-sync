@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 const browser = await chromium.launch()
 try {
   const desktop = process.env.TEST_DESKTOP
-  const page = await browser.newPage()
+  const context = await browser.newContext()
+  const page = await context.newPage()
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
   page.setDefaultTimeout(10000)
@@ -14,6 +15,23 @@ try {
   })
   await page.goto(desktop)
   await page.context().addCookies([{name:'id', value:'test-session',url:desktop,httpOnly:true}])
+  const direct = await page.context().newPage()
+  const signIn = direct.waitForResponse(r => r.url().endsWith('/api/dsm-login'))
+  await direct.goto(`${desktop}/twinsync/`)
+  const result = await signIn
+  if (!result.ok()) throw new Error((await result.json()).error)
+  assert.equal(await result.request().headerValue('x-syno-token'), 'test-csrf')
+  await direct.getByRole('heading',{name:'Home'}).waitFor()
+  const stripped = await direct.request.post(`${desktop}/twinsync/api/dsm-login`, {
+    headers: {'X-TwinSync-Login':'1'}, data:{},
+  })
+  assert.match((await stripped.json()).error, /DSM-15/)
+  await direct.route('**/webapi/entry.cgi?*', route =>
+    route.fulfill({json:{success:true,data:{synotoken:'test-csrf'}}}))
+  await direct.route('**/webman/login.cgi?*', route => route.abort())
+  await direct.reload()
+  await direct.getByRole('heading',{name:'Home'}).waitFor()
+  await direct.close()
   // Replace only the DSM-provided components; run the actual packaged window and service.
   await page.evaluate(() => {
     window.SYNO = {namespace(){}, SDS:{App:{TwinSync:{}}}}
@@ -55,7 +73,7 @@ try {
   assert.equal(standalone.url(),`${desktop}/twinsync/`)
   await page.context().clearCookies()
   await standalone.reload()
-  await standalone.getByText('Sign in through DSM').waitFor()
+  await standalone.getByText(/DSM-14/).waitFor()
   assert.equal((await page.request.get(`${desktop}/twinsync/`)).headers()['content-security-policy'], "frame-ancestors 'self'")
   assert.equal((await page.request.get(`${desktop}/twinsync/api/state`)).status(),401)
   assert.equal((await page.request.get(`${desktop}/twinsync/api/logs`)).status(),404)

@@ -97,7 +97,13 @@ def proxy_browser(node):
             location = / {{ try_files /desktop =404; }}
             location = /webapi/entry.cgi {{
               default_type application/json;
-              return 200 '{{"success":true,"data":{{"synotoken":"test-csrf"}}}}';
+              return 200 '{{"success":false,"error":{{"code":400}}}}';
+            }}
+            location = /webman/login.cgi {{
+              default_type application/json;
+              if ($arg_enable_syno_token != yes) {{ return 400; }}
+              if ($cookie_id != test-session) {{ return 200 '{{"result":"error"}}'; }}
+              return 200 '{{"result":"success","SynoToken":"test-csrf"}}';
             }}
             location /webman/ {{ return 403; }}
             {proxy}

@@ -142,6 +142,7 @@ async fn dsm_login(State(a): State<App>, h: HeaderMap, Json(_): Json<Value>) -> 
     let result: Result<Value>=async{
         let header=|name:&str|h.get(name).and_then(|v|v.to_str().ok()).unwrap_or("");
         ensure!(header("x-twinsync-login")=="1" && !header("cookie").is_empty(),"Unauthorized");
+        ensure!(!header("x-syno-token").trim().is_empty(),"The DSM sign-in header was not received. Check reverse proxy headers. (DSM-15)");
         let helper=std::env::var_os("TWINSYNC_AUTH_HELPER").context("DSM authentication helper not configured")?;
         let mut command=tokio::process::Command::new(helper);
         command.env_clear().kill_on_drop(true)
@@ -164,6 +165,7 @@ async fn dsm_login(State(a): State<App>, h: HeaderMap, Json(_): Json<Value>) -> 
                 Some(10)=>anyhow::bail!("Unauthorized"),
                 Some(11)=>anyhow::bail!("DSM could not validate the session. Sign in again on this hostname and retry. (DSM-11)"),
                 Some(13)=>anyhow::bail!("TwinSync requires a DSM administrator account. (DSM-13)"),
+                Some(16)=>anyhow::bail!("This DSM installation cannot run the session validator as the package user. (DSM-16)"),
                 _=>anyhow::bail!("Unable to verify DSM administrator membership. (DSM-12)"),
             }
         }

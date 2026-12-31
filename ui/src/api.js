@@ -26,16 +26,27 @@ export async function request(endpoint, {body, query, headers, signal} = {}) {
   return response.json()
 }
 
-export async function login() {
-  if (api.pathname === '/twinsync/api/') {
-    const response = await fetch('/webapi/entry.cgi?api=SYNO.API.Auth&version=6&method=token', {
+async function dsmToken() {
+  // DSM can reject Auth.token inside an HTTP 200 even for a valid desktop login.
+  for (const path of [
+    '/webapi/entry.cgi?api=SYNO.API.Auth&version=6&method=token',
+    '/webman/login.cgi?enable_syno_token=yes',
+  ]) {
+    const response = await fetch(path, {
       cache: 'no-store', redirect: 'error', credentials: 'same-origin',
     })
-    if (!response.ok) throw new Error(`DSM sign-in failed (${response.status}). Reopen DSM and retry.`)
+    if (!response.ok) continue
     const result = await response.json()
-    const headers = {'X-TwinSync-Login':'1'}
-    const csrf = result.data?.synotoken ?? result.data?.SynoToken
-    if (result.success && csrf) headers['X-Syno-Token'] = csrf
+    if (result.success === false || result.result === 'error') continue
+    const csrf = result.SynoToken ?? result.data?.synotoken ?? result.data?.SynoToken
+    if (typeof csrf === 'string' && csrf.trim()) return csrf
+  }
+  throw new Error('DSM did not issue a sign-in token. Sign in to DSM on this hostname and retry. (DSM-14)')
+}
+
+export async function login() {
+  if (api.pathname === '/twinsync/api/') {
+    const headers = {'X-TwinSync-Login':'1', 'X-Syno-Token':await dsmToken()}
     token = (await request('dsm-login', {body:{}, headers})).token
     return
   }
