@@ -1,0 +1,198 @@
+import {test, before, after} from 'node:test'
+import assert from 'node:assert/strict'
+import {readFile} from 'node:fs/promises'
+import {chromium} from 'playwright'
+
+let browser
+before(async () => { browser = await chromium.launch() })
+after(async () => { await browser.close() })
+
+function fixture() {
+  return {
+    name:'Studio', peer:'Archive', online:true, paired:true, coordinator:true,
+    port:8743, ignore:['*.tmp'],
+    roots:[{
+      id:'root-1', local:'/volume1/Photos', remote:'/volume1/Pictures', hours:24,
+      files:1234, remoteFiles:1233, total:1500, done:499, conflicts:1001,
+      queues:['folders','files','check','sync','conflicts'].map(name => ({
+        name, total: name === 'conflicts' ? 1001 : 10, done:0, active:name === 'sync' ? 2 : 0,
+      })),
+    }],
+  }
+}
+
+function file(index) {
+  const path = `2025/Preview <${index}>.jpg`
+  const local = {path, dir:false, size:1024, modified:1700000000000, created:null, hash:'f'.repeat(64)}
+  return {
+    root:'root-1', path, id:String(index), local,
+    remote:index === 1 ? null : {...local, modified:1700000100000, size:2048, hash:'e'.repeat(64)},
+    action:'Copy', status:'Waiting', bytes:256, size:1024,
+  }
+}
+
+async function open(t, overrides = {}, width = 1200) {
+  const state = {...fixture(),...overrides}
+  const page = await browser.newPage({viewport:{width,height:850}})
+  page.setDefaultTimeout(4000)
+  const actions = [], requests = [], errors = [], subscriptions = []
+  let socket
+  page.on('pageerror',error => errors.push(error.message))
+  t.after(async () => {
+    await page.close()
+    assert.deepEqual(errors,[])
+  })
+  await page.routeWebSocket('**/api/ws**', ws => {
+    socket = ws
+    ws.onMessage(token => {
+      if (token !== 'session') errors.push('Wrong WS token')
+      subscriptions.push(new URL(ws.url()).searchParams)
+    })
+  })
+  await page.route('**/*',async route => {
+    const req = route.request()
+    const {pathname,searchParams} = new URL(req.url())
+    const json = data => route.fulfill({json:data})
+    if (!pathname.startsWith('/api/')) {
+      const path = pathname === '/' ? '/index.html' : pathname
+      const type = {js:'text/javascript',css:'text/css',html:'text/html'}[path.split('.').at(-1)]
+      if (!type) return route.abort()
+      return route.fulfill({body:await readFile('dist'+path), contentType:type})
+    }
+    requests.push(pathname)
+    if (pathname === '/api/login') {
+      if (req.postDataJSON().token !== 'a'.repeat(64)) errors.push('Wrong ticket')
+      return json({token:'session'})
+    }
+    if (req.headers().authorization !== 'Bearer session') errors.push('Missing authorization')
+    if (pathname === '/api/state') return json(state)
+    if (pathname === '/api/browse') return json({paths:['/volume1/Photos']})
+    if (pathname === '/api/list') {
+      const total = searchParams.get('queue') === 'conflicts' ? 1001 : 1
+      const offset = Number(searchParams.get('offset'))
+      const length = Math.min(total-offset, Number(searchParams.get('limit')))
+      return json({total, items:Array.from({length},(_,i) => file(i+offset))})
+    }
+    if (pathname === '/api/preview') {
+      return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect height="60" width="60" fill="#6ab"/></svg>'})
+    }
+    if (pathname === '/api/action') {
+      const body = req.postDataJSON()
+      actions.push(body)
+      if (body.action === 'setup') return json({token:'pairing'})
+      if (body.action === 'pair') Object.assign(state,fixture())
+      return json({})
+    }
+    return route.abort()
+  })
+  await page.goto('https://local.test/#login='+'a'.repeat(64))
+  await page.waitForSelector('h1')
+  assert.equal(page.url(),'https://local.test/')
+  const action = key => page.locator(`[data-action="${key}"]`).first().click()
+  const confirm = () => page.locator('dialog .actions button:last-child').click()
+  const fits = async () => {
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('html,main,article,dialog[open]')]
+      .every(el => el.scrollWidth <= el.clientWidth + 1)),true)
+  }
+  return {page, actions, requests, subscriptions, action, confirm, fits, state, push: data => socket.send(JSON.stringify(data))}
+}
+
+test('setup, pairing and mapping via the shared-folder browser', async t => {
+  const {page,action,actions,fits,confirm} = await open(t,{paired:false,name:'',peer:''},390)
+  await fits()
+  await page.fill('[name=name]','Studio')
+  await page.fill('[name=address]','https://studio.test:8743')
+  await page.click('#setup button')
+  await page.waitForSelector('#pair')
+  assert.equal(await page.inputValue('.ticket input'),'pairing')
+  await page.fill('[name=address]','https://archive.test:8743')
+  await page.fill('[name=token]','other')
+  await page.click('#pair button')
+  await action('add')
+  await action('browse')
+  await action('open')
+  await action('use')
+  await page.fill('[name=remote]','/volume1/Pictures')
+  await fits()
+  await confirm()
+  await page.waitForSelector('dialog',{state:'hidden'})
+  assert.deepEqual(actions,[
+    {action:'setup',name:'Studio',address:'https://studio.test:8743',port:8743},
+    {action:'pair',address:'https://archive.test:8743',token:'other',coordinator:true},
+    {action:'root',local:'/volume1/Photos',remote:'/volume1/Pictures',hours:24},
+  ])
+})
+
+test('conflict details, lazy thumbnails, paged selection and 1,001 decisions', async t => {
+  const {page,action,actions,requests,confirm,fits} = await open(t)
+  await fits()
+  await action('conflicts')
+  await page.waitForSelector('.version img')
+  assert.deepEqual(await page.locator('.badge').allTextContents(),['Larger','Newer'])
+  assert.equal(await page.locator('.different').count(),6)
+  assert.ok(requests.filter(p => p === '/api/preview').length < 50)
+  await fits()
+  await page.locator('[data-action=inspect]').nth(1).click()
+  await page.getByText('Not present on this NAS').waitFor()
+  await action('select')
+  await action('next')
+  await page.getByText('1 selected',{exact:true}).waitFor()
+  await action('all')
+  await page.getByText('Keep both').click()
+  assert.equal(actions.length,0)
+  await confirm()
+  await page.waitForSelector('dialog',{state:'hidden'})
+  assert.deepEqual(actions.map(a => [a.action,a.choice,a.ids.length]),[['resolve','both',1000],['resolve','both',1]])
+  assert.equal(new Set(actions.flatMap(a => a.ids)).size,1001)
+})
+
+test('replica hides coordinator actions and can resolve a conflict at phone width', async t => {
+  const {page,action,actions,confirm,fits} = await open(t,{coordinator:false},375)
+  await fits()
+  await action('settings')
+  assert.ok(await page.locator('textarea').isDisabled())
+  assert.equal(await page.locator('[data-action=handover],[data-action=add]').count(),0)
+  await action('folder')
+  await page.click('[data-tab=queues]')
+  await page.click('[data-queue=sync]')
+  await page.waitForSelector('.transfer')
+  assert.equal(await page.locator('[data-action=remove],[data-action=restart],[data-action=scan]').count(),0)
+  await fits()
+  await action('conflicts')
+  await page.waitForSelector('.version')
+  await fits()
+  await page.click('[data-choice=remote]')
+  await confirm()
+  await page.waitForSelector('dialog',{state:'hidden'})
+  assert.deepEqual(actions,[{action:'resolve',choice:'remote',ids:['0']}])
+})
+
+test('settings retain edits on live updates; queue and recovery actions require confirmation', async t => {
+  const {page,action,actions,confirm,push,state,subscriptions} = await open(t)
+  await action('settings')
+  await page.fill('textarea','*.bak\n*.tmp')
+  await page.waitForLoadState('networkidle')
+  push({state:{...state, online:false}})
+  await page.getByText(/Archive is offline/).waitFor()
+  assert.ok(await page.locator('[data-action=handover]').isDisabled())
+  await page.click('#ignore button')
+  await confirm()
+  await action('folder')
+  await page.click('[data-tab=queues]')
+  await page.click('[data-queue=sync]')
+  await page.waitForSelector('.transfer')
+  await action('restart')
+  await confirm()
+  await action('trash')
+  await action('purge')
+  await action('cancel')
+  await action('restore')
+  await confirm()
+  await page.waitForSelector('dialog',{state:'hidden'})
+  assert.ok(subscriptions.some(q => q.get('scope') === 'root-1' && q.get('queue') === 'sync'))
+  assert.deepEqual(actions,[
+    {action:'ignore',ignore:['*.bak','*.tmp']},
+    {action:'restart',root:'root-1',queue:'sync'},
+    {action:'restore',root:'root-1',id:'0'},
+  ])
+})

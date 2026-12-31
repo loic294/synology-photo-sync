@@ -1,0 +1,98 @@
+use super::*;
+
+fn file(hash: &str) -> Entry {
+    Entry {
+        path: "photo.jpg".into(),
+        dir: false,
+        size: 10,
+        hash: hash.into(),
+        created: Some(1),
+        modified: Some(1),
+    }
+}
+
+#[test]
+fn comparison_uses_common_version_not_modification_time() {
+    let base = file("initial");
+    let mut a = base.clone();
+    a.modified = Some(5000);
+    assert_eq!(engine::decide(Some(&a), Some(&base), None), None);
+    a.created = Some(2);
+    assert_eq!(
+        engine::decide(Some(&a), Some(&base), None),
+        Some("conflict")
+    );
+    assert_eq!(
+        engine::decide(Some(&a), Some(&base), Some(&base)),
+        Some("a")
+    );
+    a.created = None;
+    assert_eq!(engine::decide(Some(&a), Some(&base), None), None);
+    let changed = file("changed");
+    assert_eq!(
+        engine::decide(Some(&changed), Some(&file("different")), Some(&base)),
+        Some("conflict")
+    );
+    assert_eq!(
+        engine::decide(None, Some(&changed), Some(&base)),
+        Some("conflict")
+    );
+    assert_eq!(engine::decide(None, Some(&base), Some(&base)), Some("a"));
+    assert_eq!(engine::decide(None, Some(&base), None), Some("b"));
+}
+
+#[test]
+fn restart_recovers_in_flight_work_and_preserves_path_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::open(dir.path().to_owned())?;
+    let mut db = app.db()?;
+    enqueue(&db, "r", "sync", "album", &json!({"to":"archive"}))?;
+    enqueue(&db, "r", "sync", "album/a", &Value::Null)?;
+    enqueue(&db, "r", "sync", "archive/b", &Value::Null)?;
+    enqueue(&db, "r", "sync", "unrelated", &Value::Null)?;
+    enqueue(&db, "r", "conflicts", "manual", &Value::Null)?;
+    let first = claim(&mut db, "sync")?.unwrap();
+    assert_eq!(first.path, "album");
+    let parallel = claim(&mut db, "sync")?.unwrap();
+    assert_eq!(parallel.path, "unrelated");
+    assert!(claim(&mut db, "sync")?.is_none());
+    assert!(claim(&mut db, "conflicts")?.is_none());
+    finish(&mut db, &parallel)?;
+    drop(db);
+    drop(app);
+    let restarted = App::open(dir.path().to_owned())?;
+    let mut db = restarted.db()?;
+    let retry = claim(&mut db, "sync")?.unwrap();
+    assert_eq!(retry.id, first.id);
+    finish(&mut db, &retry)?;
+    assert_eq!(claim(&mut db, "sync")?.unwrap().path, "album/a");
+    assert_eq!(claim(&mut db, "sync")?.unwrap().path, "archive/b");
+    Ok(())
+}
+
+#[test]
+fn manifest_pages_are_bounded_and_repeat_scan_only_returns_confirmation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?.join("library");
+    std::fs::create_dir(&root)?;
+    for n in 0..1001 {
+        std::fs::write(root.join(n.to_string()), "x")?;
+    }
+    let app = App::open(dir.path().to_owned())?;
+    let mut c = app.config()?;
+    c.roots.push(Root {
+        id: "r".into(),
+        paths: [root.clone(), root],
+        hours: 24,
+    });
+    let mut scan = json!({"op":"scan","root":"r","path":""});
+    let response = engine::local(&app, &c, &scan)?;
+    assert_eq!(response["count"], 2);
+    for (n, len) in [1000, 1].into_iter().enumerate() {
+        let page = engine::local(&app, &c, &json!({"op":"page","id":response["id"],"n":n}))?;
+        assert_eq!(page.as_array().unwrap().len(), len);
+    }
+    scan["digest"] = response["digest"].clone();
+    assert_eq!(engine::local(&app, &c, &scan)?, json!({"same":true}));
+    Ok(())
+}

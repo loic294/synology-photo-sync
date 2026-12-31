@@ -1,0 +1,16 @@
+{
+  "name": "photo-sync-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "test": "npm run build && node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "daisyui": "^5.5.0",
+    "lucide": "^1.0.0",
+    "playwright": "^1.60.0",
+    "vite": "^8.0.0"
+  }
+}

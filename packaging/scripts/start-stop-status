@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "${SYNOPKG_PKGVAR:-/var/packages/TwinSync/var}/data"
+TWINSYNC_DATA=$(pwd -P)
+bin="${SYNOPKG_PKGDEST:?}/bin/twinsync"
+
+running() {
+    [ -f service.pid ] || return 1
+    pid=$(cat service.pid) || return 1
+    case "$pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "/proc/$pid/exe" -ef "$bin" ]
+}
+
+case "${1:-}" in
+    start)
+        running && exit 0
+        [ "$(id -u)" != 0 ] || exit 1
+        TWINSYNC_PORT=8743
+        if [ -f port ]; then TWINSYNC_PORT=$(cat port); fi
+        case "$TWINSYNC_PORT" in ''|0*|*[!0-9]*) exit 1 ;; esac
+        [ "$TWINSYNC_PORT" -ge 1024 ] && [ "$TWINSYNC_PORT" -le 65535 ] || exit 1
+        export TWINSYNC_DATA TWINSYNC_PORT
+        rm -f login-*
+        "$bin" </dev/null >service.log 2>&1 &
+        echo "$!" >service.pid
+        sleep 1
+        running
+        ;;
+    stop)
+        if running; then
+            kill -TERM "$pid"
+            n=0
+            while running; do
+                [ "$n" -lt 30 ] || exit 1
+                sleep 1
+                n=$((n + 1))
+            done
+        fi
+        rm -f service.pid login-*
+        ;;
+    status)
+        running || exit 3
+        ;;
+    *) exit 1 ;;
+esac

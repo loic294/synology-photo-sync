@@ -1,0 +1,252 @@
+use super::*;
+use tokio::sync::{broadcast, Notify};
+
+pub const QUEUES: [&str; 5] = ["folders", "files", "check", "sync", "conflicts"];
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Peer {
+    pub name: String,
+    pub address: String,
+    pub cert: String,
+    pub key: String,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Root {
+    pub id: String,
+    pub paths: [PathBuf; 2],
+    pub hours: u64,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Config {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub peer: Option<Peer>,
+    pub side: usize,
+    pub leader: usize,
+    pub epoch: u64,
+    pub frozen: bool,
+    pub roots: Vec<Root>,
+    pub ignore: Vec<String>,
+}
+impl Config {
+    pub fn root(&self, id: &str) -> Result<&Root> {
+        self.roots
+            .iter()
+            .find(|r| r.id == id)
+            .context("Unknown mapping")
+    }
+    pub fn active(&self) -> bool {
+        self.side == self.leader && !self.frozen && self.peer.is_some()
+    }
+}
+#[derive(Clone)]
+pub struct App(pub Arc<Inner>);
+pub struct Inner {
+    pub data: PathBuf,
+    pub events: broadcast::Sender<String>,
+    pub work: Notify,
+    pub online: std::sync::atomic::AtomicBool,
+    pub config: Mutex<Config>,
+    pub gate: tokio::sync::RwLock<()>,
+    pub sessions: Mutex<std::collections::HashMap<String, i64>>,
+    pub client: Mutex<Option<(String, reqwest::Client)>>,
+}
+impl std::ops::Deref for App {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+impl App {
+    pub fn db(&self) -> Result<Connection> {
+        connect(&self.data)
+    }
+    pub fn open(data: PathBuf) -> Result<Self> {
+        let db = connect(&data)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS jobs(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,root TEXT,kind TEXT,path TEXT,body TEXT,status TEXT,bytes INTEGER DEFAULT 0,error TEXT DEFAULT '',again INTEGER DEFAULT 0, UNIQUE(root,kind,path));
+        CREATE INDEX IF NOT EXISTS pending ON jobs(kind,status,seq);
+        CREATE INDEX IF NOT EXISTS byroot ON jobs(root,kind,seq);
+        CREATE TABLE IF NOT EXISTS pairs(root TEXT,path TEXT,parent TEXT,a TEXT,b TEXT,base TEXT,PRIMARY KEY(root,path));
+        CREATE INDEX IF NOT EXISTS directory ON pairs(root,parent);
+        CREATE TABLE IF NOT EXISTS totals(root TEXT PRIMARY KEY,a INTEGER DEFAULT 0,b INTEGER DEFAULT 0);
+        INSERT OR IGNORE INTO totals SELECT root,count(CASE WHEN json_extract(a,'$.dir')=0 THEN 1 END),count(CASE WHEN json_extract(b,'$.dir')=0 THEN 1 END) FROM pairs GROUP BY root;
+        CREATE TRIGGER IF NOT EXISTS add_counts AFTER INSERT ON pairs BEGIN
+            INSERT INTO totals VALUES(new.root,coalesce(json_extract(new.a,'$.dir')=0,0),coalesce(json_extract(new.b,'$.dir')=0,0))
+            ON CONFLICT(root) DO UPDATE SET a=a+excluded.a,b=b+excluded.b;
+        END;
+        CREATE TRIGGER IF NOT EXISTS change_counts AFTER UPDATE OF a,b ON pairs BEGIN
+            UPDATE totals SET a=a+coalesce(json_extract(new.a,'$.dir')=0,0)-coalesce(json_extract(old.a,'$.dir')=0,0),
+              b=b+coalesce(json_extract(new.b,'$.dir')=0,0)-coalesce(json_extract(old.b,'$.dir')=0,0) WHERE root=new.root;
+        END;
+        CREATE TRIGGER IF NOT EXISTS subtract_counts AFTER DELETE ON pairs BEGIN
+            UPDATE totals SET a=a-coalesce(json_extract(old.a,'$.dir')=0,0),b=b-coalesce(json_extract(old.b,'$.dir')=0,0) WHERE root=old.root;
+        END;
+        CREATE TABLE IF NOT EXISTS marks(root TEXT,path TEXT,side INTEGER,digest TEXT,PRIMARY KEY(root,path,side));
+        CREATE TABLE IF NOT EXISTS pages(id TEXT,n INTEGER,body TEXT,stamp INTEGER,PRIMARY KEY(id,n));
+        CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,result TEXT);
+        CREATE TABLE IF NOT EXISTS dirty(seq INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT,path TEXT,UNIQUE(root,path));
+        CREATE TABLE IF NOT EXISTS history(root TEXT,kind TEXT,done INTEGER,PRIMARY KEY(root,kind));
+        UPDATE jobs SET status='ready' WHERE status='running';")?;
+        index::init(&db)?;
+        let config = match get(&db, "config")? {
+            Some(s) => serde_json::from_str(&s)?,
+            None => Config {
+                name: String::new(),
+                address: String::new(),
+                port: std::env::var("TWINSYNC_PORT")
+                    .unwrap_or_else(|_| "8743".into())
+                    .parse()?,
+                peer: None,
+                side: 0,
+                leader: 0,
+                epoch: 0,
+                frozen: false,
+                roots: vec![],
+                ignore: vec![],
+            },
+        };
+        if get(&db, "diagnostics")?.is_none() {
+            let key = uid();
+            std::fs::write(data.join("diagnostics.token"), &key)?;
+            put(&db, "diagnostics", &key)?;
+        }
+        Ok(Self(Arc::new(Inner {
+            data,
+            events: broadcast::channel(512).0,
+            work: Notify::new(),
+            online: false.into(),
+            config: Mutex::new(config),
+            gate: Default::default(),
+            sessions: Default::default(),
+            client: Default::default(),
+        })))
+    }
+    pub fn config(&self) -> Result<Config> {
+        Ok(self.config.lock().unwrap().clone())
+    }
+    pub fn save(&self, c: &Config) -> Result<()> {
+        put(&self.db()?, "config", &serde_json::to_string(c)?)?;
+        *self.config.lock().unwrap() = c.clone();
+        self.online
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.signal("config");
+        Ok(())
+    }
+    pub fn signal(&self, topic: &str) {
+        let _ = self.events.send(topic.to_string());
+        self.work.notify_waiters();
+    }
+    pub fn progress(&self, root: &str) {
+        let _ = self.events.send(root.to_string());
+    }
+    pub fn connected(&self) -> bool {
+        self.online.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+fn connect(data: &Path) -> Result<Connection> {
+    let mut db = Connection::open(data.join("state.sqlite"))?;
+    // Read-then-write transactions must not upgrade a stale WAL snapshot.
+    db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+    db.busy_timeout(Duration::from_secs(30))?;
+    Ok(db)
+}
+pub fn get(db: &Connection, k: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM settings WHERE key=?", [k], |r| r.get(0))
+        .optional()?)
+}
+pub fn put(db: &Connection, k: &str, v: &str) -> Result<()> {
+    db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, v))?;
+    Ok(())
+}
+pub fn enqueue(db: &Connection, root: &str, kind: &str, path: &str, body: &Value) -> Result<()> {
+    db.execute("INSERT INTO jobs(id,root,kind,path,body,status) VALUES(?,?,?,?,?,?) ON CONFLICT(root,kind,path) DO UPDATE SET again=(jobs.status='running'),status=CASE WHEN jobs.status='failed' THEN 'ready' ELSE jobs.status END,error='',body=CASE WHEN jobs.body='true' THEN jobs.body ELSE excluded.body END WHERE jobs.kind IN ('folders','files','check')",
+    params![uid(),root,kind,path,body.to_string(),if kind=="conflicts"{"manual"}else{"ready"}])?;
+    Ok(())
+}
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: String,
+    pub root: String,
+    pub kind: String,
+    pub path: String,
+    pub body: Value,
+}
+fn intersects(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|s| s.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
+}
+pub fn claim(db: &mut Connection, kind: &str) -> Result<Option<Job>> {
+    if !db
+        .prepare("SELECT 1 FROM jobs WHERE kind=? AND status='ready'")?
+        .exists([kind])?
+    {
+        return Ok(None);
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut busy = vec![];
+    if kind == "sync" {
+        let mut q =
+            tx.prepare("SELECT root,path,body FROM jobs WHERE kind='sync' AND status='running'")?;
+        for row in q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (root, path, body) = row?;
+            busy.push((root.clone(), path));
+            if let Some(to) = serde_json::from_str::<Value>(&body)?["to"].as_str() {
+                busy.push((root, to.into()));
+            }
+        }
+    }
+    let mut q = tx.prepare(
+        "SELECT id,root,path,body FROM jobs WHERE kind=? AND status='ready' ORDER BY seq",
+    )?;
+    let mut rows = q.query([kind])?;
+    let mut next = None;
+    while let Some(r) = rows.next()? {
+        let j = Job {
+            id: r.get(0)?,
+            root: r.get(1)?,
+            kind: kind.into(),
+            path: r.get(2)?,
+            body: serde_json::from_str(&r.get::<_, String>(3)?)?,
+        };
+        if busy.iter().any(|(root, p)| {
+            root == &j.root
+                && (intersects(p, &j.path)
+                    || j.body["to"].as_str().is_some_and(|t| intersects(p, t)))
+        }) {
+            continue;
+        }
+        next = Some(j);
+        break;
+    }
+    drop(rows);
+    drop(q);
+    if let Some(j) = &next {
+        tx.execute("UPDATE jobs SET status='running' WHERE id=?", [&j.id])?;
+    }
+    tx.commit()?;
+    Ok(next)
+}
+pub fn finish(db: &mut Connection, j: &Job) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM jobs WHERE id=? AND again=0", [&j.id])?;
+    tx.execute("UPDATE jobs SET again=0,status='ready' WHERE id=?", [&j.id])?;
+    tx.execute(
+        "INSERT INTO history VALUES(?,?,1) ON CONFLICT(root,kind) DO UPDATE SET done=done+1",
+        (&j.root, &j.kind),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+pub fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |p| p.0)
+}

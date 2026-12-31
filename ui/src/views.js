@@ -1,0 +1,178 @@
+import {basename, btn, bytes, comparison, empty, esc, icon, meter, number, preview, queues} from './components.js'
+
+const count = (roots, key) => roots.reduce((sum, root) => sum + root[key], 0)
+const conflicts = roots => count(roots, 'conflicts')
+const pending = root => {
+  const sync = root.queues.find(q => q.name === 'sync')
+  return sync ? Math.max(0, sync.total - sync.done) : 0
+}
+const rootName = root => basename(root.local)
+const disabled = condition => condition ? 'disabled' : ''
+const rootID = root => `data-root="${esc(root.id)}"`
+const nav = (active, action, label, glyph, attrs = '', suffix = '') => `
+  <button data-action="${action}" ${active ? 'aria-current="page"' : ''} ${attrs}>
+    ${glyph ? icon(glyph, 19) : ''}<span>${esc(label)}</span>${suffix}</button>`
+
+export function navigation(state, view) {
+  const {scope, root} = view
+  const total = conflicts(state.roots)
+  return `<div class="brand">${icon('CloudSync', 29)} TwinSync</div>
+    <nav aria-label="Main">
+      ${nav(scope === 'home', 'home', 'Home', 'House')}
+      ${nav(scope === 'conflicts', 'conflicts', 'Conflicts', 'CircleAlert', '', total ? `<b>${number(total)}</b>` : '')}
+      ${nav(scope === 'settings', 'settings', 'Settings', 'Settings')}
+      ${nav(scope === 'trash', 'trash', 'Recovery', 'Trash2')}
+    </nav>
+    <div class="folder-title"><h3>Shared folders</h3>
+      ${state.coordinator && state.paired ? btn('add', '', 'Plus', 'square', 'aria-label="Add folder" title="Add folder"') : ''}</div>
+    <nav aria-label="Folders">${state.roots.map(r =>
+      nav(root === r.id, 'folder', rootName(r), 'Folder', `${rootID(r)} title="${esc(r.local)}"`,
+        r.conflicts ? `<b>${number(r.conflicts)}</b>` : '')).join('')}</nav>
+    <footer>${icon('HardDrive', 20)}<div>${esc(state.name)}<small>${state.coordinator ? 'Coordinator' : 'Replica'}</small></div></footer>`
+}
+
+function status(roots, state, scoped = false) {
+  const done = count(roots, 'done'), total = count(roots, 'total')
+  const syncing = roots.reduce((sum, root) => sum + pending(root), 0)
+  const errors = conflicts(roots)
+  const queues = roots.flatMap(r => r.queues)
+  const active = queues.filter(q => q.active > 0).length
+  const failed = queues.some(q => q.failed > 0)
+  const busy = queues.some(q => q.name !== 'conflicts' && q.total > q.done)
+  const [glyph, label, tone] = !state.online ? ['CloudOff','Offline','muted'] :
+    failed ? ['CircleAlert','Queue needs attention','warning'] :
+    errors ? ['CircleAlert','Conflicts','warning'] :
+    busy ? ['RefreshCw','Syncing','blue'] : ['CircleCheck','Completed','success']
+  const nas = (name, side, key) => `<div>${icon('HardDrive', 28)}<div><strong>${esc(name)}</strong>
+    <small>${side} · ${number(count(roots, key))} files</small></div></div>`
+  return `<section class="status-card" style="color:var(--${tone})">
+    ${icon(glyph,48)}<div><strong>${label}</strong>
+    <small>${number(active)} active queues · ${number(syncing)} transfers remaining</small></div>
+    ${syncing ? meter(done,total,'Sync progress') : ''}
+  </section><section class="summary">
+    <div class="connection">
+      ${nas(state.name, 'Local', 'files')}
+      <div class="bridge ${state.online ? 'connected' : 'offline'}">${icon(state.online ? 'ArrowLeftRight' : 'CloudOff', 23)}
+        <strong>${state.online ? 'Connected' : 'Offline'}</strong></div>
+      ${nas(state.peer, 'Remote', 'remoteFiles')}
+    </div>
+    <div class="totals">
+      <div>${icon('CircleCheck')} Completed <b>${number(done)}</b></div>
+      <div>${icon('RefreshCw')} Syncing <b>${number(syncing)}</b></div>
+      <button data-action="${scoped ? 'root-conflicts' : 'conflicts'}">${icon('CircleAlert')} Conflicts <b>${number(errors)}</b></button>
+    </div>
+  </section>`
+}
+
+function queueRows(roots, activeOnly) {
+  const rows = roots.flatMap(root => root.queues.filter(q => !activeOnly || q.active || q.total > q.done)
+    .map(q => `<button class="queue-row" data-action="detail" ${rootID(root)} data-queue="${esc(q.name)}">
+      ${icon(queues[q.name][1], 20)}<span>${queues[q.name][0]}${activeOnly ? `<small>${esc(rootName(root))}</small>` : ''}</span>
+      ${meter(q.done, q.total, queues[q.name][0])}<span>${number(q.done)} / ${number(q.total)}</span>
+      <span>${number(q.active)} active</span>${icon('ChevronRight')}</button>`)).join('')
+  return `<section class="rows">${rows || empty('No active queues', 'New work will appear here automatically.')}</section>`
+}
+
+function home(state) {
+  if (!state.roots.length) return `<h1>Home</h1>${status([], state)}
+    ${empty('No shared folders', state.coordinator ? 'Map a folder on each NAS to begin syncing.' : 'Add a folder on the coordinator.', 'FolderSync')}
+    ${state.coordinator ? `<div class="center">${btn('add','Add folder','Plus','primary')}</div>` : ''}`
+  return `<h1>Home</h1>${status(state.roots, state)}
+    <h2>Active queues</h2>${queueRows(state.roots, true)}
+    <h2>Shared folders</h2><div class="cards">${state.roots.map(root => `
+      <button class="folder-card" data-action="folder" ${rootID(root)}>
+        <h3>${icon('FolderSync', 21)}${esc(rootName(root))}${icon('ChevronRight')}</h3>
+        <small>${esc(root.local)} ↔ ${esc(root.remote)}</small>
+        ${meter(root.done,root.total,'Sync progress')}
+        <div>${number(root.done)} completed · ${number(pending(root))} syncing · ${number(root.conflicts)} conflicts</div>
+      </button>`).join('')}</div>`
+}
+
+function folder(state, root, view) {
+  const {tab, queue} = view
+  const actions = state.coordinator ? btn('scan','Scan now','RefreshCw') : ''
+  let body
+  if (tab === 'status') {
+    body = `${status([root], state, true)}<h2>Active queues</h2>${queueRows([root],true)}`
+  } else if (tab === 'settings') {
+    body = `<section class="setting"><h2>Folder mapping</h2><dl>
+      <dt>${esc(state.name)}</dt><dd>${esc(root.local)}</dd>
+      <dt>${esc(state.peer)}</dt><dd>${esc(root.remote)}</dd>
+      <dt>Schedule</dt><dd>Every ${number(root.hours)} hours</dd></dl>
+      ${state.coordinator ? btn('edit','Edit mapping','FolderOpen') : ''}</section>
+      <section class="setting"><h2>Verify files</h2><p>Read every file again and compare its content hash across both NAS. This may take a while.</p>
+      ${state.coordinator ? btn('verify','Verify all files','ShieldCheck') : ''}</section>`
+  } else if (tab === 'queues' && !queue) {
+    body = queueRows([root],false)
+  } else {
+    const controls = state.coordinator && queue !== 'conflicts' ?
+      btn('restart','Restart','RotateCcw') + btn('remove','Remove work','Trash2','danger') : ''
+    body = tab === 'queues' ? `<div class="toolbar">${btn('back','Queues','ArrowLeft')}
+      <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : '<p>Transfers start in queue order.</p>'
+    body += list(state, view)
+  }
+  return `<div class="heading"><h1>${esc(rootName(root))}</h1>${actions}</div>
+    <nav class="tabs" aria-label="Folder">${['status','syncing','queues','settings'].map(t =>
+      nav(tab === t, 'tab', t[0].toUpperCase()+t.slice(1), null, `data-tab="${t}"`)).join('')}</nav>${body}`
+}
+
+function settings(state) {
+  return `<h1>Settings</h1>
+    <section class="setting"><h2>Connection</h2><dl>
+      <dt>Local NAS</dt><dd>${esc(state.name)}</dd><dt>Remote NAS</dt><dd>${esc(state.peer)}</dd>
+      ${state.address ? `<dt>Address</dt><dd>${esc(state.address)}</dd>` : ''}
+      <dt>HTTPS port</dt><dd>${esc(state.port)}</dd>
+      <dt>Coordinator</dt><dd>${esc(state.coordinator ? state.name : state.peer)}</dd></dl>
+      ${state.coordinator ? `<p>Transfer control of folders, queues and rules to ${esc(state.peer)}. Both NAS must be online.</p>
+        ${btn('handover','Transfer control','ArrowLeftRight','',disabled(!state.online))}` :
+        '<p>Manage folders, queues and rules from the coordinator. You can resolve conflicts here.</p>'}</section>
+    <section class="setting"><h2>Ignore patterns</h2><p>Enter one glob per line. Excluded files are not treated as deletions.</p>
+      <form id="ignore"><textarea class="textarea" aria-label="Ignore patterns" rows="6" name="ignore" placeholder="*.tmp" ${disabled(!state.coordinator)}>${esc(state.ignore.join('\n'))}</textarea>
+      ${state.coordinator ? '<button class="btn primary">Save patterns</button>' : ''}</form></section>`
+}
+
+function list(state, view) {
+  if (view.error) return `${empty('Unable to load this queue',view.error,'CloudOff')}${btn('retry','Retry','RefreshCw')}`
+  const {items, total} = view.list || {}
+  if (!items) return '<p role="status">Loading files…</p>'
+  const conflict = view.queue === 'conflicts', trash = view.queue === 'trash'
+  if (!total) return empty(conflict ? 'No conflicts' : trash ? 'Recovery is empty' : 'Queue is empty',
+    conflict ? 'No files need your decision.' : trash ? 'Deleted and replaced files stored here can be restored.' : 'There is no work to display.')
+  const pager = `<page-controls data-limit="${view.limit}" data-total="${total}" data-offset="${view.offset}"></page-controls>`
+  if (conflict) {
+    const item = items.find(i => i.id === view.current) || items[0]
+    if (!item) return pager
+    const count = view.all ? total : view.selected.size
+    return `<div class="toolbar">
+      <label><input type="checkbox" data-action="all" ${view.all ? 'checked' : ''}> Select all ${number(total)}</label>
+      <strong>${count ? `${number(count)} selected` : ''}</strong>${pager}</div>
+      <div class="split"><div class="conflict-list">
+        ${items.map(i => `<div class="conflict-row ${item.id === i.id ? 'current' : ''}">
+          <input type="checkbox" aria-label="Select ${esc(i.path)}" data-action="select" data-id="${esc(i.id)}" ${view.all || view.selected.has(i.id) ? 'checked' : ''}>
+          <button data-action="inspect" data-id="${esc(i.id)}">${preview(i)}<span>${esc(basename(i.path))}<small>${esc(i.path)}</small></span></button>
+        </div>`).join('')}</div>
+        <div class="versions"><h2>${esc(item.path)}</h2><p>${esc(item.error || item.action)}</p>
+          ${comparison(item,'local',state.name)}${comparison(item,'remote',state.peer)}
+          <div class="decisions"><strong>${count ? `Resolve ${number(count)} selected` : 'Resolve this conflict'}</strong>
+          ${['local','remote','both'].map((choice,i) => btn('resolve',['Keep local','Keep remote','Keep both'][i],
+            null, '', `data-choice="${choice}" data-id="${esc(item.id)}" ${disabled(!state.online)}`)).join('')}</div>
+        </div></div>`
+  }
+  return `<div class="toolbar">${pager}</div><section class="rows">${items.map(item => `
+    <div class="file-row">${trash ? icon('Trash2',22) : preview(item)}<div class="file-info"><strong>${esc(item.path)}</strong>
+    <small>${trash ? `${esc(state.roots.find(r => r.id === item.root)?.local)}${item.modified == null ? '' : ` · Modified ${esc(new Date(item.modified).toLocaleString())}`}` :
+      [item.action,item.status].filter(Boolean).map(esc).join(' · ')}</small>${item.error ? `<p class="error">${esc(item.error)}</p>` : ''}</div>
+    ${trash ? `<span>${bytes(item.size)}</span>${btn('restore','Restore','RotateCcw','',`data-id="${esc(item.id)}"`)}
+      ${btn('purge','Purge','Trash2','danger',`data-id="${esc(item.id)}"`)}` :
+      `<div class="transfer">${meter(item.bytes,item.size,'Bytes transferred')}<small>${bytes(item.bytes)} / ${bytes(item.size)}</small></div>`}
+    </div>`).join('')}</section>`
+}
+
+export function content(state, view) {
+  if (view.scope === 'settings') return settings(state)
+  if (view.scope === 'home') return home(state)
+  if (view.scope === 'conflicts') return `<h1>Conflicts</h1>${list(state,view)}`
+  if (view.scope === 'trash') return `<h1>Recovery</h1><p>Private copies on ${esc(state.name)} remain here until you restore or permanently purge them.</p>${list(state,view)}`
+  const root = state.roots.find(r => r.id === view.root)
+  return root ? folder(state, root, view) : empty('Folder unavailable', 'Choose another folder from the sidebar.', 'Folder')
+}

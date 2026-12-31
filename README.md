@@ -1,0 +1,85 @@
+# TwinSync
+
+TwinSync synchronizes files between two Synology NAS. The Rust service and embedded web UI
+run on each NAS, without Docker or a Node runtime. See the
+[installation and upgrade guide](packaging/README.md) for the two SPKs,
+HTTPS Package Center source and required DSM acceptance checks. Start with
+disposable shares and independent backups. Physical NAS compatibility is not
+verified.
+
+## Install the prerelease
+
+In **Package Center → Settings → Package Sources → Add**, enter `TwinSync`
+and the URL for **that NAS only**. Refresh the Community tab and select TwinSync.
+
+| NAS | Package source URL |
+| --- | --- |
+| DS1522+ | `https://loic294.github.io/synology-photo-sync/r1000.json` |
+| DS418 | `https://loic294.github.io/synology-photo-sync/rtd1296.json` |
+
+These static catalogs track prereleases and do not detect your model. Packages
+are unsigned. If DSM cannot load the static source, use **Manual Install** with
+the matching `.spk` from [GitHub Releases](https://github.com/loic294/synology-photo-sync/releases).
+Do not lower DSM's trust settings.
+
+## Pairing and operation
+
+1. Open TwinSync from DSM as an administrator on each NAS. Give each a distinct
+   name and its own reachable HTTPS origin, including the port (default 8743).
+   If changing the port, restart before pairing. Allow both directions.
+2. Copy the second NAS's one-use invitation to the first over a trusted channel.
+   Invitations expire after ten minutes. Enter the second address on the first
+   NAS, select the coordinator and pair once. The token includes the TLS identity.
+3. On the coordinator, map two existing writable directories. Initial sync merges
+   missing files in both directions. Same-path differences require review.
+   New changes are detected by filesystem watches; the default reconciliation
+   interval is 24 hours. **Verify all files** bypasses the local hash cache.
+4. Set global ignore globs on the coordinator. `*.tmp` matches basenames at any
+   depth and `exports/**` matches descendants of `exports`. Reserved DSM folders,
+   `.twinsync`, symlinks and special files are excluded. Changing mapping paths
+   establishes a new baseline, not a request to delete the previous trees.
+5. Either administrator can resolve conflicts. Local and remote refer to the
+   viewing NAS. Keeping both retains the coordinator's original filename and
+   adds a peer-named copy, or retains the survivor for delete versus edit.
+   Coordinator handover requires both instances online; never force a second
+   coordinator during an outage.
+
+One-sided changes propagate after initial agreement. Modification time is a
+cache hint, not a conflict. Creation time uses a logical override when a copy has
+a new filesystem birth time. Files removed or replaced by TwinSync go first
+to `.twinsync` in the mapped root. When the share's existing `#recycle` is
+accessible, look there for `TwinSync-<operation-id>-<name>`; otherwise use
+**Recovery** on the receiving NAS. Private copies have no automatic expiry.
+Restore refuses to overwrite an existing path. Only purge copies you no longer
+need. Deletions by other applications are outside TwinSync's control.
+
+## Development and diagnostics
+
+```sh
+npm --prefix ui ci
+npm --prefix ui run build
+cargo test
+cargo build
+python3 tests/two_nodes.py
+```
+
+The integration runner uses two temporary data directories, loopback clients
+and disposable folders, not DSM accounts. With Playwright Chromium installed,
+run `npm --prefix ui test` and `TWINSYNC_BROWSER_TEST=1 python3 tests/two_nodes.py`.
+For separate scale checks, use `cargo test --release library_scale -- --ignored --nocapture`
+and `cargo build --release` followed by
+`TWINSYNC_TEST_BIN=target/release/twinsync TWINSYNC_LARGE_TEST=1 python3 tests/two_nodes.py`.
+The latter transfers a sparse 10 GB source to a real staged copy; allow disk
+space for both. Local results do not predict NAS throughput.
+
+Logs rotate daily under the package data directory (`logs/`, seven files).
+Local agents can read `GET /api/logs?filter=<text>` on the service HTTPS port
+from loopback with the private `diagnostics.token` as a bearer credential.
+Verify the service certificate; do not log or share the token. Results are
+newest first, up to 1,000 matching lines from the latest 256 KiB.
+
+Known limitations: previews use a bounded media prefix and browser decoding;
+unsupported or large media may show an icon. An inaccessible folder or a
+filesystem without safe atomic rename support can require manual intervention.
+Use **Queues** to inspect and restart failed work. Removing queued work does
+not undo completed writes or permanently exclude files from subsequent scans.

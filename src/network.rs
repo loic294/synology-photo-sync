@@ -1,0 +1,334 @@
+use super::*;
+use axum::{
+    extract::ws::{Message, WebSocket},
+    http::HeaderMap,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::{
+    tungstenite::{client::IntoClientRequest, Message as Wire},
+    Connector,
+};
+
+const HOST: &str = "twinsync.invalid";
+pub async fn tls(app: &App) -> Result<axum_server::tls_rustls::RustlsConfig> {
+    let cert = app.data.join("identity.der");
+    let key = app.data.join("key.der");
+    if !cert.exists() && !key.exists() {
+        let mut names = vec![HOST.to_owned()];
+        if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+            if !name.trim().is_empty() {
+                names.push(name.trim().to_owned());
+            }
+        }
+        if let Ok(extra) = std::env::var("TWINSYNC_TLS_NAMES") {
+            names.extend(
+                extra
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        let pair = rcgen::generate_simple_self_signed(names)?;
+        std::fs::write(&key, pair.signing_key.serialize_der())?;
+        std::fs::write(&cert, pair.cert.der())?;
+    }
+    Ok(axum_server::tls_rustls::RustlsConfig::from_der(
+        vec![std::fs::read(cert)?],
+        std::fs::read(key)?,
+    )
+    .await?)
+}
+pub fn certificate(app: &App) -> Result<String> {
+    Ok(B64.encode(std::fs::read(app.data.join("identity.der"))?))
+}
+pub fn address(s: &str) -> Result<(String, u16)> {
+    let url = reqwest::Url::parse(s)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Enter an HTTPS origin including port"
+    );
+    Ok((
+        url.host_str()
+            .context("Missing host")?
+            .trim_matches(['[', ']'])
+            .to_string(),
+        url.port_or_known_default().context("Missing port")?,
+    ))
+}
+async fn endpoint(p: &Peer) -> Result<std::net::SocketAddr> {
+    let (host, port) = address(&p.address)?;
+    let mut addresses = tokio::net::lookup_host((host.as_str(), port)).await?;
+    addresses.find(|a| a.is_ipv4()).context("No IPv4 address")
+}
+async fn client(app: &App, p: &Peer) -> Result<reqwest::Client> {
+    let id = format!("{}:{}", p.address, p.cert);
+    if let Some((key, c)) = &*app.client.lock().unwrap() {
+        if key == &id {
+            return Ok(c.clone());
+        }
+    }
+    let addr = endpoint(p).await?;
+    let c = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_der(&B64.decode(&p.cert)?)?)
+        .resolve(HOST, addr)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600))
+        .build()?;
+    *app.client.lock().unwrap() = Some((id, c.clone()));
+    Ok(c)
+}
+pub async fn chunk(
+    app: &App,
+    root: &str,
+    id: &str,
+    offset: u64,
+    entry: Option<&Entry>,
+    bytes: Option<axum::body::Bytes>,
+) -> Result<axum::body::Bytes> {
+    let c = app.config()?;
+    let p = c.peer.as_ref().context("Not paired")?;
+    let port = address(&p.address)?.1;
+    let mut req = client(app, p)
+        .await?
+        .post(format!("https://{HOST}:{port}/chunk"))
+        .bearer_auth(&p.key)
+        .query(&[("root", root), ("id", id)])
+        .query(&[("offset", offset), ("epoch", c.epoch)]);
+    if let Some(data) = bytes {
+        req = req.body(data)
+    } else {
+        req = req.json(entry.context("No file requested")?)
+    }
+    let r = req.send().await?;
+    ensure!(
+        r.status().is_success(),
+        "Chunk rejected: {}",
+        r.text().await?
+    );
+    Ok(r.bytes().await?)
+}
+pub fn bearer(h: &HeaderMap) -> Option<&str> {
+    h.get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+pub fn auth(app: &App, h: &HeaderMap) -> Result<Config> {
+    let c = app.config()?;
+    let p = c.peer.as_ref().context("Not paired")?;
+    ensure!(bearer(h) == Some(&p.key), "Invalid peer credential");
+    Ok(c)
+}
+pub async fn post(app: &App, p: &Peer, path: &str, v: &Value) -> Result<Value> {
+    let port = address(&p.address)?.1;
+    let r = client(app, p)
+        .await?
+        .post(format!("https://{HOST}:{port}/{path}"))
+        .bearer_auth(&p.key)
+        .json(v)
+        .send()
+        .await?;
+    let ok = r.status().is_success();
+    let val = r.json::<Value>().await?;
+    ensure!(ok, "Peer: {}", val["error"]);
+    Ok(val)
+}
+pub async fn rpc(app: &App, mut v: Value) -> Result<Value> {
+    let c = app.config()?;
+    v["epoch"] = json!(c.epoch);
+    post(app, c.peer.as_ref().context("Not paired")?, "peer", &v).await
+}
+pub fn setup(app: &App, c: &mut Config, v: &Value) -> Result<Value> {
+    ensure!(c.peer.is_none(), "Already paired");
+    c.name = text(v, "name")?.trim().to_string();
+    ensure!(!c.name.is_empty() && c.name.len() <= 100, "Invalid name");
+    c.address = text(v, "address")?.into();
+    c.port = address(&c.address)?.1;
+    ensure!(
+        c.port >= 1024 && v["port"].as_u64() == Some(c.port as u64),
+        "Port must match address and be >=1024"
+    );
+    let secret = uid();
+    put(
+        &app.db()?,
+        "invite",
+        &json!([secret, now() + 600]).to_string(),
+    )?;
+    app.save(c)?;
+    Ok(json!({"token":format!("{}.{}",certificate(app)?,secret)}))
+}
+pub async fn pair(app: &App, c: &mut Config, v: &Value) -> Result<Value> {
+    ensure!(
+        c.peer.is_none() && !c.name.is_empty(),
+        "Complete setup on both devices first"
+    );
+    let (cert, secret) = text(v, "token")?.split_once('.').context("Invalid token")?;
+    ensure!(cert != certificate(app)?, "Cannot pair with self");
+    let mut p = Peer {
+        name: String::new(),
+        address: text(v, "address")?.into(),
+        cert: cert.into(),
+        key: secret.into(),
+    };
+    let leader = if v["coordinator"].as_bool().context("Select coordinator")? {
+        0
+    } else {
+        1
+    };
+    let me = Peer {
+        name: c.name.clone(),
+        address: c.address.clone(),
+        cert: certificate(app)?,
+        key: uid(),
+    };
+    let r = post(app, &p, "pair", &json!({"peer":me,"leader":leader})).await?;
+    p.name = text(&r, "name")?.into();
+    p.key = me.key;
+    c.peer = Some(p);
+    c.side = 0;
+    c.leader = leader;
+    c.epoch = 1;
+    app.save(c)?;
+    Ok(json!({}))
+}
+pub async fn accept(app: &App, h: &HeaderMap, v: Value) -> Result<Value> {
+    let _guard = app.gate.write().await;
+    let mut c = app.config()?;
+    let db = app.db()?;
+    let invite: Value = serde_json::from_str(&get(&db, "invite")?.context("No invite")?)?;
+    ensure!(
+        c.peer.is_none()
+            && bearer(h).is_some()
+            && bearer(h) == invite[0].as_str()
+            && invite[1].as_i64().unwrap_or(0) > now(),
+        "Invalid or expired invite"
+    );
+    let p: Peer = serde_json::from_value(v["peer"].clone())?;
+    address(&p.address)?;
+    c.peer = Some(p);
+    c.side = 1;
+    c.leader = if v["leader"] == 1 { 1 } else { 0 };
+    c.epoch = 1;
+    app.save(&c)?;
+    db.execute("DELETE FROM settings WHERE key='invite'", [])?;
+    Ok(json!({"name":c.name}))
+}
+pub async fn socket(
+    p: &Peer,
+    path: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
+    let addr = endpoint(p).await?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(B64.decode(&p.cert)?.into())?;
+    let cfg = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .context("TLS provider unavailable")?
+            .clone(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let mut req = format!("wss://{HOST}:{}{}", addr.port(), path).into_client_request()?;
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {}", p.key).parse()?);
+    Ok(tokio_tungstenite::client_async_tls_with_config(
+        req,
+        tokio::net::TcpStream::connect(addr).await?,
+        None,
+        Some(Connector::Rustls(Arc::new(cfg))),
+    )
+    .await?
+    .0)
+}
+fn online(app: &App, value: bool) {
+    app.online
+        .store(value, std::sync::atomic::Ordering::Release);
+    app.signal("online");
+}
+pub async fn incoming(app: App, mut ws: WebSocket) -> Result<()> {
+    let c = app.config()?;
+    ensure!(c.leader == c.side, "Not coordinator");
+    let mut events = app.events.subscribe();
+    let mut ready = false;
+    loop {
+        tokio::select! {
+            msg=ws.recv()=>match msg{
+                Some(Ok(Message::Text(t))) if t=="dirty"=>{if !ready{online(&app,true);ready=true;}app.signal("pull")},
+                None|Some(Err(_))|Some(Ok(Message::Close(_)))=>break,
+                _=>{}
+            },
+            event=events.recv()=>if event.as_deref()==Ok("config") || event.is_err() {break},
+            _=tokio::time::sleep(Duration::from_secs(25))=>if ws.send(Message::Ping(vec![].into())).await.is_err(){break}
+        }
+    }
+    if ready {
+        online(&app, false)
+    }
+    Ok(())
+}
+async fn follow(app: &App, p: &Peer) -> Result<()> {
+    let mut events = app.events.subscribe();
+    let mut ws = socket(p, "/control").await?;
+    let shared = rpc(app, json!({"op":"settings"})).await?;
+    {
+        let _g = app.gate.write().await;
+        let mut c = app.config()?;
+        if c.side == c.leader {
+            return Ok(());
+        }
+        if serde_json::to_value(&c.roots)? != shared["roots"] || json!(c.ignore) != shared["ignore"]
+        {
+            c.roots = serde_json::from_value(shared["roots"].clone())?;
+            c.ignore = serde_json::from_value(shared["ignore"].clone())?;
+            app.save(&c)?;
+            events = app.events.subscribe();
+        }
+    }
+    // Reconcile events missed while this service was stopped or disconnected.
+    for root in &app.config()?.roots {
+        app.db()?.execute(
+            "INSERT OR REPLACE INTO dirty(root,path) VALUES(?,'/')",
+            [&root.id],
+        )?;
+    }
+    online(app, true);
+    ws.send(Wire::Text("dirty".into())).await?;
+    loop {
+        tokio::select! {
+            msg=ws.next()=>match msg {None|Some(Ok(Wire::Close(_)))=>break,Some(Err(e))=>return Err(e.into()),_=>{}},
+            event=events.recv()=>match event.as_deref(){Ok("dirty")|Err(_)=>ws.send(Wire::Text("dirty".into())).await?,Ok("config")=>break,_=>{}},
+            _=tokio::time::sleep(Duration::from_secs(20))=>ws.send(Wire::Ping(vec![].into())).await?
+        }
+    }
+    Ok(())
+}
+pub fn start(app: App) {
+    tokio::spawn(async move {
+        let mut events = app.events.subscribe();
+        loop {
+            let c = app.config().unwrap();
+            if let Some(p) = c.peer.filter(|_| c.side != c.leader) {
+                if let Err(e) = follow(&app, &p).await {
+                    warn!("Coordinator connection: {e:#}")
+                }
+                *app.client.lock().unwrap() = None;
+                online(&app, false);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            } else {
+                let _ = events.recv().await;
+            }
+        }
+    });
+}

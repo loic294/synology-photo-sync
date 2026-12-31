@@ -1,0 +1,22 @@
+name: Validate DSM packages
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: rustup update stable && rustup default stable
+      - run: ./packaging/build.sh
+      - run: cd dist && sha256sum -c SHA256SUMS

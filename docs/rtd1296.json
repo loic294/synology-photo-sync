@@ -1,0 +1,27 @@
+{
+  "packages": [
+    {
+      "package": "TwinSync",
+      "version": "0.1.0-1",
+      "dname": "TwinSync",
+      "desc": "Bidirectional folder synchronization between two Synology NAS.",
+      "maintainer": "TwinSync",
+      "link": "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-1/TwinSync-rtd1296-0.1.0-1.spk",
+      "md5": "c978d752b3c573b1e96c35adfae8e90a",
+      "size": 4689920,
+      "qinst": true,
+      "qupgrade": true,
+      "qstart": true,
+      "startable": "yes",
+      "sha256": "6f3c01fd1e1da48b493b0194d99001ecf4373abc207f927b0f90675be439d1c6",
+      "thumbnail": [
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-1/icon_72.png",
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-1/icon_256.png"
+      ],
+      "thumbnail_retina": [
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-1/icon_256.png",
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-1/icon_256.png"
+      ]
+    }
+  ]
+}

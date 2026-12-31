@@ -1,0 +1,179 @@
+"""Run the native service twice against isolated temporary shares."""
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+
+
+def wait(predicate, timeout=35):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(.2)
+    raise AssertionError(f"Condition timed out at line {predicate.__code__.co_firstlineno}")
+
+
+class Node:
+    def __init__(self, base, name):
+        self.data = base / name
+        self.data.mkdir()
+        self.share = base / "volume" / name
+        self.share.mkdir(parents=True)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.address = f"https://127.0.0.1:{self.port}"
+        self.start()
+        self.invite = self.action("setup", name=name, address=self.address, port=self.port)["token"]
+
+    def start(self):
+        self.proc = subprocess.Popen([os.getenv("TWINSYNC_TEST_BIN","target/debug/twinsync")], env=dict(
+            os.environ, TWINSYNC_DATA=str(self.data), TWINSYNC_PORT=str(self.port),
+            TWINSYNC_VOLUME=str(self.share.parent)))
+        self.token = ""
+        ticket = secrets.token_hex(32)
+        (self.data / ("login-" + ticket)).write_text("test-admin\n")
+
+        def login():
+            assert self.proc.poll() is None
+            try:
+                self.token = self.api("login", {"token": ticket})["token"]
+                return True
+            except URLError:
+                return False
+        wait(login)
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+
+    def api(self, path, data=None):
+        req = Request(self.address + "/api/" + path, None if data is None else json.dumps(data).encode(),
+                      {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+        try:
+            with urlopen(req, context=ssl._create_unverified_context(), timeout=15) as response:
+                return json.load(response)
+        except HTTPError as e:
+            raise AssertionError((path, e.read())) from e
+
+    def action(self, action, **params):
+        return self.api("action", dict(action=action, **params))
+
+
+def exercise(a, b):
+    a.action("pair", address=b.address, token=b.invite, coordinator=True)
+    wait(lambda: a.api("state")["online"] and b.api("state")["online"])
+    assert str(a.share) in a.api("browse?side=local&path=" + str(a.share.parent))["paths"]
+    assert str(b.share) in a.api("browse?side=remote&path=" + str(b.share.parent))["paths"]
+    for n, body in [(a, "alpha"), (b, "beta")]:
+        (n.share / "conflict.txt").write_text(body)
+    (a.share / "album").mkdir()
+    (a.share / "album/empty").mkdir()
+    payload = os.urandom(9_500_000)
+    (a.share / "album/file.bin").write_bytes(payload)
+    (b.share / "other.txt").write_text("peer")
+    a.action("root", local=str(a.share), remote=str(b.share), hours=24)
+    root = a.api("state")["roots"][0]["id"]
+    wait(lambda: (b.share / "album/file.bin").exists() and (a.share / "other.txt").exists())
+    assert (b.share / "album/file.bin").read_bytes() == payload
+    wait(lambda: (b.share / "album/empty").is_dir())
+    conflicts = b.api("list?queue=conflicts")
+    assert conflicts["total"] == 1, conflicts
+    if os.getenv("TWINSYNC_BROWSER_TEST"):
+        ticket = secrets.token_hex(32)
+        (b.data / ("login-" + ticket)).write_text("test-admin\n")
+        subprocess.run(["node", "ui/test/live.mjs"], check=True, timeout=30,
+                       env=dict(os.environ, TEST_LOGIN=json.dumps([b.address, ticket])))
+    b.action("resolve", choice="both", ids=[conflicts["items"][0]["id"]])
+    wait(lambda: len(list(a.share.glob("conflict*.txt"))) == 2)
+    for node in a, b:
+        assert (node.share / "conflict.txt").read_text() == "alpha"
+        assert next(node.share.glob("conflict (*")).read_text() == "beta"
+    (a.share / "other.txt").write_text("edited")
+    wait(lambda: (b.share / "other.txt").read_text() == "edited")
+    (a.share / "other.txt").unlink()
+    wait(lambda: not (b.share / "other.txt").exists())
+    assert b.api("list?queue=trash")["total"] >= 2
+    original = (b.share / "album/file.bin").stat().st_mtime_ns
+    os.utime(a.share / "album/file.bin", (1_700_000_000, 1_700_000_000))
+    (a.share / "album/new.txt").write_text("new")
+    wait(lambda: (b.share / "album/new.txt").exists())
+    assert (b.share / "album/file.bin").stat().st_mtime_ns == original
+    b.stop()
+    (a.share / "offline.txt").write_text("pending")
+    (a.share / "album/new.txt").unlink()
+    (b.share / "album/new.txt").write_text("surviving edit")
+    b.start()
+    wait(lambda: (b.share / "offline.txt").exists())
+    wait(lambda: a.api("list?queue=conflicts")["total"] == 1)
+    conflict = a.api("list?queue=conflicts")["items"][0]
+    assert conflict["path"] == "album/new.txt" and conflict["local"] is None
+    a.action("resolve", choice="both", ids=[conflict["id"]])
+    wait(lambda: (a.share / "album/new.txt").exists())
+    assert (a.share / "album/new.txt").read_text() == "surviving edit"
+    a.action("ignore", ignore=["*.tmp"])
+    wait(lambda: b.api("state")["online"] and b.api("state")["ignore"] == ["*.tmp"])
+    (a.share / "hidden.tmp").write_text("ignored")
+    (a.share / "included").write_text("included")
+    wait(lambda: (b.share / "included").exists())
+    assert not (b.share / "hidden.tmp").exists()
+    a.action("verify", root=root)
+    wait(lambda: not any(q["active"] for q in a.api("state")["roots"][0]["queues"]))
+    a.action("handover")
+    wait(lambda: b.api("state")["coordinator"] and b.api("state")["online"])
+    (b.share / "new.txt").write_text("coordinator")
+    wait(lambda: (a.share / "new.txt").exists())
+    assert b.api("list?queue=conflicts")["total"] == 0
+
+
+def large_transfer(a, b):
+    a.action("pair", address=b.address, token=b.invite, coordinator=True)
+    wait(lambda: a.api("state")["online"] and b.api("state")["online"])
+    size = 10_000_000_000
+    with (b.share / "large").open("wb") as file:
+        file.truncate(size)
+        file.seek(size - 4)
+        file.write(b"done")
+    start = time.monotonic()
+    a.action("root", local=str(a.share), remote=str(b.share), hours=24)
+    wait(lambda: any(p.stat().st_size > 50_000_000 for p in (a.share / ".twinsync").glob("*.part")), 300)
+    a.stop()
+    saved = next((a.share / ".twinsync").glob("*.part")).stat().st_size
+    assert 0 < saved < size
+    a.start()
+    wait(lambda: (a.share / "large").exists(), 900)
+    with (a.share / "large").open("rb") as file:
+        assert file.seek(-4, 2) == size - 4 and file.read() == b"done"
+    assert a.api("list?queue=conflicts")["total"] == 0
+    print(f"10 GB transfer resumed after {saved} bytes, elapsed {time.monotonic()-start:.1f}s")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        nodes = []
+        try:
+            for name in ("alpha", "beta"):
+                nodes.append(Node(base, name))
+            (large_transfer if os.getenv("TWINSYNC_LARGE_TEST") else exercise)(*nodes)
+            print("Two-node sync passed")
+        except Exception:
+            for node in nodes:
+                if node.proc.poll() is None:
+                    print(node.api("state"))
+                    for queue in ("folders", "files", "check", "sync", "conflicts"):
+                        print(queue, node.api("list?queue=" + queue)["items"][:3])
+                for log in (node.data / "logs").glob("sync.*"):
+                    print(log.read_text()[-1500:])
+            raise
+        finally:
+            for node in nodes:
+                node.stop()

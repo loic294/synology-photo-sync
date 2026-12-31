@@ -1,0 +1,12 @@
+{
+  ".url": {
+    "com.twinsync.Admin": {
+      "type": "url",
+      "title": "TwinSync",
+      "desc": "Manage synchronization",
+      "icon": "images/icon_{0}.png",
+      "url": "3rdparty/TwinSync/launch.cgi",
+      "allUsers": false
+    }
+  }
+}

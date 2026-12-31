@@ -1,0 +1,666 @@
+use super::*;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, DefaultBodyLimit, Query, State,
+    },
+    http::{HeaderMap, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::{get as route, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use futures_util::StreamExt;
+use network::{auth, bearer, rpc};
+use rust_embed::RustEmbed;
+
+#[derive(RustEmbed)]
+#[folder = "ui/dist/"]
+struct Assets;
+pub fn router(app: App) -> Router {
+    Router::new()
+        .route("/api/login", post(login))
+        .route("/api/ws", route(socket))
+        .route("/api/action", post(action))
+        .route("/api/logs", route(logs))
+        .route("/api/state", route(state))
+        .route("/api/list", route(list))
+        .route("/api/browse", route(dirs))
+        .route("/api/preview", route(preview))
+        .route("/pair", post(pair))
+        .route("/peer", post(peer))
+        .route("/chunk", post(chunk))
+        .route("/control", route(control))
+        .route("/observe", route(observe))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .fallback(asset)
+        .with_state(app)
+}
+async fn asset(uri: Uri) -> Response {
+    let path = match uri.path() {
+        "/" => "index.html",
+        p => p.trim_start_matches('/'),
+    };
+    let Some(file) = Assets::get(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match path.rsplit('.').next() {
+        Some("css") => "text/css",
+        Some("js") => "text/javascript",
+        Some("svg") => "image/svg+xml",
+        Some("html") => "text/html",
+        _ => "application/octet-stream",
+    };
+    (
+        [
+            ("content-type", mime),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+        ],
+        file.data.into_owned(),
+    )
+        .into_response()
+}
+fn response(r: Result<Value>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            let code = if e.to_string() == "Unauthorized" {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (code, Json(json!({"error":format!("{e:#}")}))).into_response()
+        }
+    }
+}
+fn session(app: &App, token: Option<&str>) -> Result<()> {
+    ensure!(
+        token
+            .and_then(|k| app.sessions.lock().unwrap().get(k).copied())
+            .is_some_and(|expiry| expiry > now()),
+        "Unauthorized"
+    );
+    Ok(())
+}
+async fn login(State(a): State<App>, Json(v): Json<Value>) -> Response {
+    response((|| {
+        let ticket = text(&v, "token")?;
+        ensure!(
+            ticket.len() == 64 && ticket.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Unauthorized"
+        );
+        let file = a.data.join(format!("login-{ticket}"));
+        let meta = file
+            .symlink_metadata()
+            .map_err(|_| anyhow::anyhow!("Unauthorized"))?;
+        ensure!(
+            meta.is_file() && meta.modified()?.elapsed()? < Duration::from_secs(60),
+            "Unauthorized"
+        );
+        let user = std::fs::read_to_string(&file)?;
+        std::fs::remove_file(file)?;
+        ensure!(!user.trim().is_empty(), "Unauthorized");
+        let key = uid();
+        let mut sessions = a.sessions.lock().unwrap();
+        sessions.retain(|_, expiry| *expiry > now());
+        sessions.insert(key.clone(), now() + 28800);
+        Ok(json!({"token":key}))
+    })())
+}
+async fn logs(
+    State(a): State<App>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    h: HeaderMap,
+    Query(q): Query<Value>,
+) -> Response {
+    response((|| {
+        use std::io::{Read, Seek, SeekFrom};
+        ensure!(
+            addr.ip().is_loopback()
+                && bearer(&h).is_some()
+                && get(&a.db()?, "diagnostics")?.as_deref() == bearer(&h),
+            "Unauthorized"
+        );
+        let last = std::fs::read_dir(a.data.join("logs"))?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|f| f.file_name().to_string_lossy().starts_with("sync."))
+            .max_by_key(|f| f.file_name())
+            .context("No logs")?;
+        let mut f = std::fs::File::open(last.path())?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(262144)))?;
+        let mut bytes = vec![];
+        f.take(262144).read_to_end(&mut bytes)?;
+        let filter = q["filter"].as_str().unwrap_or("");
+        Ok(
+            json!({"lines":String::from_utf8_lossy(&bytes).lines().rev().filter(|line|line.contains(filter)).take(1000).collect::<Vec<_>>()}),
+        )
+    })())
+}
+async fn pair(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Response {
+    response(network::accept(&a, &h, v).await)
+}
+#[derive(Deserialize)]
+struct Range {
+    root: String,
+    id: String,
+    offset: u64,
+    epoch: u64,
+}
+async fn chunk(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(q): Query<Range>,
+    data: axum::body::Bytes,
+) -> Response {
+    let result: Result<_> = async {
+        let _guard = a.gate.read().await;
+        let c = auth(&a, &h)?;
+        ensure!(
+            !c.frozen && c.leader != c.side && c.epoch == q.epoch,
+            "Stale coordinator"
+        );
+        let root = c.root(&q.root)?.paths[c.side].clone();
+        let read = h
+            .get("content-type")
+            .is_some_and(|v| v == "application/json");
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            ensure!(root.canonicalize()? == root, "Root unavailable");
+            if read {
+                return files::read(
+                    &root,
+                    &serde_json::from_slice(&data)?,
+                    q.offset,
+                    engine::CHUNK,
+                );
+            }
+            ensure!(data.len() <= engine::CHUNK, "Oversize chunk");
+            files::append(&root, &q.id, q.offset, &data)?;
+            Ok(Vec::new())
+        })
+        .await?
+    }
+    .await;
+    match result {
+        Ok(data) => data.into_response(),
+        Err(e) => response(Err(e)),
+    }
+}
+async fn control(State(a): State<App>, h: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if !auth(&a, &h).is_ok_and(|c| c.side == c.leader) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |socket| async move {
+        if let Err(e) = network::incoming(a, socket).await {
+            warn!("Control connection: {e:#}")
+        }
+    })
+}
+async fn peer(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Response {
+    response(
+        async {
+            auth(&a, &h)?;
+            let op = text(&v, "op")?;
+            if op == "handover" {
+                return crate::handover::receive(&a, v).await;
+            }
+            let _guard = a.gate.read().await;
+            let c = a.config()?;
+            ensure!(v["epoch"] == c.epoch && !c.frozen, "Stale coordinator");
+            if c.active() {
+                return match op {
+                    "settings" => Ok(json!({"roots":c.roots,"ignore":c.ignore})),
+                    "state" => snapshot(&a, 1 - c.side),
+                    "list" => items(&a, 1 - c.side, serde_json::from_value(v["query"].clone())?),
+                    "resolve" => engine::resolve(&a, &c, 1 - c.side, &v),
+                    "preview" => media(&a, &c, &v),
+                    _ => anyhow::bail!("Coordinator-only operation"),
+                };
+            }
+            if op == "preview" {
+                return media(&a, &c, &v);
+            }
+            if op == "validate" {
+                return validate(&a, text(&v, "path")?);
+            }
+            let app = a.clone();
+            tokio::task::spawn_blocking(move || engine::local(&app, &c, &v)).await?
+        }
+        .await,
+    )
+}
+fn volumes() -> Result<Vec<PathBuf>> {
+    if let Some(base) = std::env::var_os("TWINSYNC_VOLUME") {
+        return Ok(vec![PathBuf::from(base).canonicalize()?]);
+    }
+    Ok(std::fs::read_dir("/")?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.to_str()
+                .and_then(|s| s.strip_prefix("/volume"))
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        })
+        .collect())
+}
+fn allowed(a: &App, path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path.is_dir()
+            && path.canonicalize()? == path
+            && !path.starts_with(&a.data)
+            && !a.data.starts_with(path),
+        "Choose a real directory outside package data"
+    );
+    ensure!(
+        volumes()?.iter().any(|p| path.starts_with(p))
+            && !path.components().any(|s| {
+                let n = s.as_os_str().to_string_lossy();
+                n.starts_with('@') || n.starts_with('#') || n.starts_with(".twinsync")
+            }),
+        "Not a shared folder"
+    );
+    Ok(())
+}
+fn validate(a: &App, s: &str) -> Result<Value> {
+    let p = Path::new(s);
+    allowed(a, p)?;
+    ensure!(
+        !volumes()?.contains(&p.to_path_buf()),
+        "Select a share or subdirectory"
+    );
+    std::fs::read_dir(p)?;
+    let probe = p.join(format!(".twinsync-probe-{}", uid()));
+    std::fs::create_dir(&probe)?;
+    std::fs::remove_dir(probe)?;
+    Ok(json!({}))
+}
+pub fn browse(a: &App, path: &str) -> Result<Value> {
+    let mut paths = vec![];
+    if path.is_empty() || path == "/" {
+        paths = volumes()?
+    } else {
+        let p = Path::new(path);
+        allowed(a, p)?;
+        for entry in std::fs::read_dir(p)? {
+            let child = entry?.path();
+            if allowed(a, &child).is_ok() {
+                paths.push(child)
+            }
+        }
+    }
+    paths.sort();
+    ensure!(paths.len() <= 1000, "Too many folders; enter path directly");
+    Ok(json!({"paths":paths}))
+}
+async fn dirs(State(a): State<App>, h: HeaderMap, Query(v): Query<Value>) -> Response {
+    response(
+        async {
+            session(&a, bearer(&h))?;
+            ensure!(a.config()?.active(), "Coordinator only");
+            if v["side"] == "remote" {
+                rpc(&a, json!({"op":"browse","path":v["path"]})).await
+            } else {
+                browse(&a, text(&v, "path")?)
+            }
+        }
+        .await,
+    )
+}
+async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Response {
+    response(
+        async {
+            session(&a, bearer(&h))?;
+            let op = text(&v, "action")?;
+            if op == "resolve" {
+                let _guard = a.gate.read().await;
+                let c = a.config()?;
+                if c.active() {
+                    return engine::resolve(&a, &c, c.side, &v);
+                }
+                return rpc(
+                    &a,
+                    json!({"op":"resolve","ids":v["ids"],"choice":v["choice"]}),
+                )
+                .await;
+            }
+            let _guard = a.gate.write().await;
+            let mut c = a.config()?;
+            if op == "setup" {
+                return network::setup(&a, &mut c, &v);
+            }
+            if op == "pair" {
+                return network::pair(&a, &mut c, &v).await;
+            }
+            if matches!(op, "restore" | "purge") {
+                let out = engine::local(&a, &c, &json!({"op":op,"id":v["id"],"root":v["root"]}))?;
+                a.signal("all");
+                return Ok(out);
+            }
+            ensure!(c.active(), "Coordinator only");
+            if op == "handover" {
+                return crate::handover::initiate(&a).await;
+            }
+            if op == "root" {
+                let local = text(&v, "local")?;
+                let remote = text(&v, "remote")?;
+                validate(&a, local)?;
+                rpc(&a, json!({"op":"validate","path":remote})).await?;
+                let hours = v["hours"].as_u64().context("Missing interval")?;
+                ensure!((1..=87600).contains(&hours), "Invalid interval");
+                let mut paths = [PathBuf::from(local), PathBuf::from(remote)];
+                if c.side == 1 {
+                    paths.swap(0, 1)
+                }
+                let mut id = uid();
+                if let Some(existing) = v["id"].as_str() {
+                    let r = c.root(existing)?;
+                    if r.paths == paths {
+                        id = r.id.clone()
+                    }
+                    c.roots.retain(|r| r.id != existing);
+                }
+                for r in &c.roots {
+                    for (path, existing) in paths.iter().zip(&r.paths) {
+                        ensure!(
+                            !path.starts_with(existing) && !existing.starts_with(path),
+                            "Overlapping mapping"
+                        )
+                    }
+                }
+                if let Some(old) = v["id"].as_str().filter(|s| *s != id) {
+                    a.db()?.execute("DELETE FROM jobs WHERE root=?", [old])?;
+                }
+                c.roots.push(Root { id, paths, hours });
+                a.save(&c)?;
+            } else if op == "ignore" {
+                c.ignore = serde_json::from_value(v["ignore"].clone())?;
+                ensure!(c.ignore.len() <= 1000, "Too many patterns");
+                for pattern in &c.ignore {
+                    ensure!(!pattern.trim_end_matches('/').is_empty(), "Empty glob");
+                    globset::Glob::new(pattern)?;
+                }
+                let mut db = a.db()?;
+                let tx = db.transaction()?;
+                tx.execute_batch("DELETE FROM jobs WHERE kind!='conflicts';DELETE FROM marks;")?;
+                tx.commit()?;
+                a.save(&c)?;
+            } else {
+                let r = c.root(text(&v, "root")?)?;
+                let db = a.db()?;
+                match op {
+                    "scan" | "verify" => {
+                        enqueue(&db, &r.id, "folders", "", &json!(op == "verify"))?
+                    }
+                    "restart" | "remove" => {
+                        let q = text(&v, "queue")?;
+                        ensure!(
+                            QUEUES[..4].contains(&q),
+                            "Use conflict resolution for manual work"
+                        );
+                        if op == "remove" {
+                            db.execute("DELETE FROM jobs WHERE root=? AND kind=?", (&r.id, q))?;
+                            db.execute("DELETE FROM marks WHERE root=?", [&r.id])?;
+                        } else {
+                            db.execute(
+                                "UPDATE jobs SET status='ready',error='' WHERE root=? AND kind=?",
+                                (&r.id, q),
+                            )?;
+                        }
+                    }
+                    _ => anyhow::bail!("Invalid action"),
+                }
+                a.signal(&r.id)
+            }
+            Ok(json!({}))
+        }
+        .await,
+    )
+}
+fn snapshot(a: &App, side: usize) -> Result<Value> {
+    let c = a.config()?;
+    let db = a.db()?;
+    let mut roots = vec![];
+    for r in &c.roots {
+        let (x, y): (i64, i64) = db
+            .query_row("SELECT a,b FROM totals WHERE root=?", [&r.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .unwrap_or_default();
+        let mut queues = vec![];
+        for kind in QUEUES {
+            let (pending,active,failed):(i64,i64,i64)=db.query_row("SELECT count(*),count(CASE WHEN status='running' THEN 1 END),count(CASE WHEN status='failed' THEN 1 END) FROM jobs WHERE root=? AND kind=?",(&r.id,kind),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            let done: i64 = db
+                .query_row(
+                    "SELECT done FROM history WHERE root=? AND kind=?",
+                    (&r.id, kind),
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            queues.push(json!({"name":kind,"total":pending+done,"done":done,"active":active,"failed":failed}));
+        }
+        let counts = [x, y];
+        roots.push(json!({"id":r.id,"local":r.paths[side],"remote":r.paths[1-side],"hours":r.hours,"files":counts[side],"remoteFiles":counts[1-side],"total":queues[3]["total"],"done":queues[3]["done"],"conflicts":queues[4]["total"],"queues":queues}));
+    }
+    let peer = c.peer.as_ref().map(|p| p.name.as_str()).unwrap_or("");
+    let address = if side == c.side {
+        &c.address
+    } else {
+        &c.peer.as_ref().unwrap().address
+    };
+    let port = if side == c.side {
+        c.port
+    } else {
+        network::address(address)?.1
+    };
+    Ok(
+        json!({"name":if side==c.side{&c.name}else{peer},"peer":if side==c.side{peer}else{&c.name},"address":address,"online":a.connected(),"paired":c.peer.is_some(),"coordinator":side==c.leader,"port":port,"ignore":c.ignore,"roots":roots}),
+    )
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct View {
+    #[serde(default)]
+    root: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    queue: String,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+fn items(a: &App, side: usize, q: View) -> Result<Value> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 1000);
+    let root =
+        if q.root.is_empty() && !matches!(q.scope.as_str(), "home" | "settings" | "conflicts") {
+            q.scope
+        } else {
+            q.root
+        };
+    if q.queue == "trash" {
+        let c = a.config()?;
+        let mut all = vec![];
+        for r in &c.roots {
+            if root.is_empty() || r.id == root {
+                for mut item in files::trash(&r.paths[c.side])? {
+                    item["root"] = json!(r.id);
+                    all.push(item)
+                }
+            }
+        }
+        return Ok(
+            json!({"total":all.len(),"items":all.into_iter().skip(q.offset).take(limit).collect::<Vec<_>>()}),
+        );
+    }
+    let db = a.db()?;
+    let total: i64 = db.query_row(
+        "SELECT count(*) FROM jobs WHERE kind=?1 AND (?2='' OR root=?2)",
+        (&q.queue, &root),
+        |r| r.get(0),
+    )?;
+    let mut stmt=db.prepare("SELECT id,root,path,body,bytes,status,error FROM jobs WHERE kind=?1 AND (?2='' OR root=?2) ORDER BY seq LIMIT ?3 OFFSET ?4")?;
+    let mut rows = stmt.query(params![q.queue, root, limit, q.offset])?;
+    let mut out = vec![];
+    while let Some(r) = rows.next()? {
+        let b: Value = serde_json::from_str(&r.get::<_, String>(3)?)?;
+        let source = b["source"].as_u64().unwrap_or(0) as usize;
+        out.push(json!({"id":r.get::<_,String>(0)?,"root":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"action":b["action"],"size":b["versions"][source]["size"].as_u64().unwrap_or(0),"bytes":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"error":r.get::<_,String>(6)?,"local":b["versions"][side],"remote":b["versions"][1-side]}))
+    }
+    Ok(json!({"total":total,"items":out}))
+}
+async fn state(State(a): State<App>, h: HeaderMap) -> Response {
+    response(
+        async {
+            session(&a, bearer(&h))?;
+            let c = a.config()?;
+            if c.side != c.leader && a.connected() {
+                rpc(&a, json!({"op":"state"})).await
+            } else {
+                snapshot(&a, c.side)
+            }
+        }
+        .await,
+    )
+}
+async fn list(State(a): State<App>, h: HeaderMap, Query(q): Query<View>) -> Response {
+    response(
+        async {
+            session(&a, bearer(&h))?;
+            let c = a.config()?;
+            if c.side != c.leader && q.queue != "trash" {
+                rpc(&a, json!({"op":"list","query":q})).await
+            } else {
+                items(&a, c.side, q)
+            }
+        }
+        .await,
+    )
+}
+fn media(a: &App, c: &Config, v: &Value) -> Result<Value> {
+    let root = &c.root(text(v, "root")?)?.paths[c.side];
+    let path = text(v, "path")?;
+    let mime = match path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        _ => anyhow::bail!("Unsupported preview"),
+    };
+    allowed(a, root)?;
+    let limit = if mime.starts_with("video/") {
+        2 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    Ok(json!({"mime":mime,"data":B64.encode(files::preview(root,path,limit)?)}))
+}
+async fn preview(State(a): State<App>, h: HeaderMap, Query(mut v): Query<Value>) -> Response {
+    let result: Result<_> = async {
+        session(&a, bearer(&h))?;
+        v["op"] = json!("preview");
+        let r = if v["side"] == "remote" {
+            rpc(&a, v).await?
+        } else {
+            media(&a, &a.config()?, &v)?
+        };
+        Ok((
+            [
+                ("content-type", text(&r, "mime")?.to_string()),
+                ("x-content-type-options", "nosniff".into()),
+            ],
+            B64.decode(text(&r, "data")?)?,
+        )
+            .into_response())
+    }
+    .await;
+    result.unwrap_or_else(|e| response(Err(e)))
+}
+async fn socket(State(a): State<App>, Query(q): Query<View>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |mut s| async move {
+        if let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_secs(5), s.recv()).await
+        {
+            if session(&a, Some(&t)).is_ok() {
+                let _ = stream(&a, s, q, false).await;
+            }
+        }
+    })
+}
+async fn observe(
+    State(a): State<App>,
+    h: HeaderMap,
+    Query(q): Query<View>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !auth(&a, &h).is_ok_and(|c| c.active()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |s| async move {
+        let _ = stream(&a, s, q, true).await;
+    })
+}
+async fn stream(a: &App, mut s: WebSocket, q: View, remote: bool) -> Result<()> {
+    let mut events = a.events.subscribe();
+    let c = a.config()?;
+    let side = if remote { 1 - c.side } else { c.side };
+    if !remote && c.side != c.leader && a.connected() && q.queue != "trash" {
+        let url = reqwest::Url::parse_with_params(
+            "https://localhost/observe",
+            &[
+                ("scope", q.scope),
+                ("queue", q.queue),
+                ("offset", q.offset.to_string()),
+                ("limit", q.limit.unwrap_or(50).to_string()),
+            ],
+        )?;
+        let mut peer = network::socket(
+            c.peer.as_ref().unwrap(),
+            &format!("/observe?{}", url.query().unwrap()),
+        )
+        .await?;
+        loop {
+            tokio::select! {
+                msg=peer.next()=>match msg{Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t)))=>s.send(Message::Text(t.to_string().into())).await?,Some(Err(e))=>return Err(e.into()),None=>break,_=>{}},
+                _=s.recv()=>break
+            }
+        }
+        return Ok(());
+    }
+    loop {
+        let mut packet = json!({"state":snapshot(a,side)?});
+        if !q.queue.is_empty() {
+            packet["list"] = items(a, side, q.clone())?;
+        }
+        s.send(Message::Text(packet.to_string().into())).await?;
+        loop {
+            tokio::select! {
+                _=s.recv()=>return Ok(()),
+                topic=events.recv()=>{
+                    let topic=topic.unwrap_or_else(|_|"all".into());
+                    if topic=="config"||topic=="online"{return Ok(())}
+                    if topic=="all"||topic==q.scope||matches!(q.scope.as_str(),"home"|"conflicts"){break}
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        while let Ok(topic) = events.try_recv() {
+            if topic == "config" || topic == "online" {
+                return Ok(());
+            }
+        }
+    }
+}
