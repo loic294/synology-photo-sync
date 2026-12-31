@@ -2,25 +2,25 @@
   "packages": [
     {
       "package": "TwinSync",
-      "version": "0.1.0-23",
+      "version": "0.1.0-24",
       "dname": "TwinSync",
       "desc": "Bidirectional folder synchronization between two Synology NAS.",
       "maintainer": "TwinSync",
-      "link": "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-23/TwinSync-rtd1296-0.1.0-23.spk",
-      "md5": "1c9cb082042a52fc11f115ed229be9f8",
+      "link": "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-24/TwinSync-rtd1296-0.1.0-24.spk",
+      "md5": "8725c652111675beda76c6c064906bb7",
       "size": 5662720,
       "qinst": true,
       "qupgrade": true,
       "qstart": true,
       "startable": "yes",
-      "sha256": "ba34f062391e43e502abc151bf540a9e1285a263deaa439c28177f40a8df4cf9",
+      "sha256": "1ba767a90ecadc2eed2f118270f3fcc45f9aadbce60e43ce3cc76ef76a2238bd",
       "thumbnail": [
-        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-23/icon_72.png",
-        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-23/icon_256.png"
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-24/icon_72.png",
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-24/icon_256.png"
       ],
       "thumbnail_retina": [
-        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-23/icon_256.png",
-        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-23/icon_256.png"
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-24/icon_256.png",
+        "https://github.com/loic294/synology-photo-sync/releases/download/v0.1.0-24/icon_256.png"
       ]
     }
   ]
