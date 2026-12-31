@@ -40,7 +40,9 @@ Use the [model-specific URLs](../README.md#install-the-prerelease) for GitHub Pa
 The two static feeds support GET, not DSM clients that require POST. For those
 clients use the HTTPS server below or install the matching release manually.
 
-For an approved release, upload both SPKs, both icons, `SHA256SUMS`, `catalog.json`
+Publish every new verified TwinSync build as a GitHub prerelease and update
+both Package Center feeds as part of the same delivery. Do not publish test
+compilations or reuse a version. Upload both SPKs, both icons, `SHA256SUMS`, `catalog.json`
 and `feed.py` from the same verified build to the GitHub release tagged
 `v<version>-<build>`. Run `python3 packaging/pages.py` against those same assets,
 then publish `docs/` from `main` via Pages. Check both catalog links and SHA-256
