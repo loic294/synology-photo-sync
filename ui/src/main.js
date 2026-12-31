@@ -90,11 +90,18 @@ class PhotoSync extends HTMLElement {
     return {root, queue, offset, limit}
   }
 
-  async load() {
+  async load(offset = this.view.offset) {
     this.unsubscribe?.()
     const version = ++this.generation
     if (this.view.scope === 'logs') return
     const {root, ...query} = this.query()
+    query.offset = offset
+    const refreshing = query.queue === 'conflicts' && this.view.list?.items.length && !!this.querySelector('main')
+    if (refreshing) {
+      this.view.refreshing = true
+      this.view.retryOffset = null
+      this.render()
+    }
     const scope = root || (this.view.scope === 'trash' ? 'settings' : this.view.scope)
     try {
       const [state, result] = await Promise.all([
@@ -102,7 +109,15 @@ class PhotoSync extends HTMLElement {
         query.queue ? request('list', {query: {root, ...query}}).catch(error => ({error})) : null,
       ])
       if (version !== this.generation) return
-      if (result?.error?.status === 401) throw result.error
+      if (result?.error && (refreshing || result.error.status === 401)) throw result.error
+      if (refreshing && offset && offset >= result.total) return this.load(0)
+      this.view.refreshing = false
+      this.view.retryOffset = null
+      if (offset !== this.view.offset) {
+        this.view.offset = offset
+        this.view.current = null
+        this.querySelector('.conflict-list')?.scrollTo(0,0)
+      }
       this.view.error = result?.error?.message
       this.receive({state,list:result?.error ? null : result})
       if (version !== this.generation) return
@@ -113,7 +128,12 @@ class PhotoSync extends HTMLElement {
         if (banner) banner.textContent = 'Live updates paused. Showing the last snapshot while reconnecting…'
       })
     } catch (error) {
-      if (version === this.generation) this.failure(error)
+      if (version !== this.generation) return
+      if (!refreshing || [401,403].includes(error.status)) return this.failure(error)
+      this.view.refreshing = false
+      this.view.retryOffset = offset
+      this.render()
+      notify(`Could not refresh conflicts. ${error.message}`)
     }
   }
 
@@ -142,6 +162,10 @@ class PhotoSync extends HTMLElement {
   }
 
   go(options) {
+    if (options.queue === 'conflicts' && this.view.queue === 'conflicts' &&
+        (options.root || '') === this.view.root && options.scope === this.view.scope) {
+      return this.load()
+    }
     this.view = {...fresh(), ...options}
     this.querySelector('article').replaceChildren()
     this.querySelector('main').scrollTop = 0
@@ -150,6 +174,7 @@ class PhotoSync extends HTMLElement {
   }
 
   page(offset) {
+    if (this.view.queue === 'conflicts') return this.load(offset)
     this.go({...this.view, list: null, current: null, offset})
   }
 
@@ -192,6 +217,8 @@ class PhotoSync extends HTMLElement {
         }
       } catch (e) {
         if (sent) {
+          view.selected.clear()
+          view.all = false
           this.page(0)
           document.querySelector('dialog').close()
           notify(`${number(sent)} decisions submitted. Review the remaining conflicts. ${e.message}`)
@@ -200,7 +227,9 @@ class PhotoSync extends HTMLElement {
         throw e
       }
       notify(`${number(sent)} decisions submitted.`)
-      this.go({...view, offset:0, list:null, selected:new Set(), all:false})
+      view.selected.clear()
+      view.all = false
+      this.load(0)
     })
   }
 
@@ -211,6 +240,7 @@ class PhotoSync extends HTMLElement {
     const item = v.list?.items.find(i => i.id === id)
     switch (action) {
       case 'retry': return this.open()
+      case 'retry-conflicts': return this.load(v.retryOffset)
       case 'home': case 'settings': case 'logs': return this.go({scope:action})
       case 'trash': case 'conflicts': return this.go({scope:action,queue:action})
       case 'root-conflicts': return this.go({scope:'folder',root:v.root,tab:'queues',queue:'conflicts'})

@@ -167,7 +167,11 @@ function list(state, view) {
     if (!item) return pager
     const count = view.all ? total : view.selected.size
     return `<div class="toolbar">
-      <label><input type="checkbox" data-action="all" ${view.all ? 'checked' : ''}> Select all ${number(total)}</label>
+      <div class="conflict-selection">
+        <label><input type="checkbox" data-action="all" ${view.all ? 'checked' : ''}> Select all ${number(total)}</label>
+        ${view.refreshing ? '<span class="loading loading-spinner loading-sm" role="status" aria-label="Refreshing conflicts"></span>' : ''}
+      </div>
+      ${view.retryOffset != null ? btn('retry-conflicts','Retry refresh','RefreshCw') : ''}
       <strong>${count ? `${number(count)} selected` : ''}</strong>${pager}</div>
       <div class="split"><div class="conflict-list">
         ${items.map(i => `<div class="conflict-row ${item.id === i.id ? 'current' : ''}">
@@ -178,7 +182,7 @@ function list(state, view) {
           ${comparison(item,'local',state.name)}${comparison(item,'remote',state.peer)}
           <div class="decisions"><strong>${count ? `Resolve ${number(count)} selected` : 'Resolve this conflict'}</strong>
           ${['local','remote','both'].map((choice,i) => btn('resolve',['Keep local','Keep remote','Keep both'][i],
-            null, '', `data-choice="${choice}" data-id="${esc(item.id)}" ${disabled(!state.online || state.roots.some(r => r.id === item.root && r.paused))}`)).join('')}</div>
+            null, '', `data-choice="${choice}" data-id="${esc(item.id)}" ${disabled(view.refreshing || view.retryOffset != null || !state.online || state.roots.some(r => r.id === item.root && r.paused))}`)).join('')}</div>
         </div></div>`
   }
   return `<div class="toolbar">${pager}</div><section class="rows">${items.map(item => `

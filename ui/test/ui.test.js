@@ -195,6 +195,55 @@ test('conflict details, lazy thumbnails, paged selection and 1,001 decisions', a
   assert.equal(new Set(actions.flatMap(a => a.ids)).size,1001)
 })
 
+test('conflict reloads retain the current page and details until the new list arrives', async t => {
+  const {page,action,confirm} = await open(t)
+  const delayList = async () => {
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    await page.route('**/api/list?*',async route => {
+      await gate
+      await route.fallback()
+    },{times:1})
+    return release
+  }
+  const spinner = page.getByRole('status',{name:'Refreshing conflicts'})
+  const loading = page.getByText('Loading files…')
+  const initial = await delayList()
+  await action('conflicts')
+  await loading.waitFor()
+  initial()
+  await page.locator('[data-action=inspect]').nth(1).click()
+  const details = page.locator('.versions h2')
+  const previous = await details.textContent()
+  const next = await delayList()
+  await action('next')
+  await spinner.waitFor()
+  assert.equal(await spinner.evaluate(el => el.previousElementSibling.textContent.trim()), 'Select all 1,001')
+  assert.equal(await loading.count(),0)
+  assert.equal(await details.textContent(),previous)
+  assert.match(await page.locator('page-controls').innerText(),/1–50/)
+  assert.ok(await page.getByText('Keep local').isDisabled())
+  next()
+  await spinner.waitFor({state:'hidden'})
+  assert.match(await details.textContent(),/Preview <50>/)
+  await page.getByText('Keep local').click()
+  const resolved = await delayList()
+  await confirm()
+  await spinner.waitFor()
+  assert.equal(await loading.count(),0)
+  assert.match(await details.textContent(),/Preview <50>/)
+  resolved()
+  await spinner.waitFor({state:'hidden'})
+  assert.match(await details.textContent(),/Preview <0>/)
+  await page.route('**/api/list?*',route=>route.fulfill({status:504,body:'Timeout'}),{times:1})
+  await action('next')
+  await page.getByText('Retry refresh').waitFor()
+  assert.equal(await spinner.count(),0)
+  assert.match(await details.textContent(),/Preview <0>/)
+  await action('retry-conflicts')
+  await page.locator('.versions h2').filter({hasText:'Preview <50>'}).waitFor()
+})
+
 test('queue details report file counts while Syncing reports transfer bytes', async t => {
   const {page,action,push,state} = await open(t)
   await action('folder')
