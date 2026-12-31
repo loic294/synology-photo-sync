@@ -18,7 +18,7 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
     let mut db = app.db()?;
     match op {
         "dirty" => {
-            let mut q = db.prepare("SELECT seq,root,path FROM dirty ORDER BY seq LIMIT 1000")?;
+            let mut q = db.prepare("SELECT seq,root,path FROM dirty WHERE root NOT IN (SELECT id FROM paused_roots) ORDER BY seq LIMIT 1000")?;
             let rows = q
                 .query_map([], |r| {
                     Ok(json!([
@@ -31,10 +31,18 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
             return Ok(Value::Array(rows));
         }
         "ack" => {
-            db.execute(
-                "DELETE FROM dirty WHERE seq<=?",
-                [v["seq"].as_i64().context("Missing seq")?],
-            )?;
+            if let Some(ids) = v["ids"].as_array() {
+                ensure!(ids.len() <= 1000, "Too many acknowledgments");
+                db.execute(
+                    "DELETE FROM dirty WHERE seq IN (SELECT value FROM json_each(?))",
+                    [v["ids"].to_string()],
+                )?;
+            } else {
+                db.execute(
+                    "DELETE FROM dirty WHERE seq<=? AND root NOT IN (SELECT id FROM paused_roots)",
+                    [v["seq"].as_i64().context("Missing seq")?],
+                )?;
+            }
             return Ok(Value::Null);
         }
         "page" => {
@@ -54,6 +62,9 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
     }
     let root = path_for(c, v)?;
     let id = text(v, "root")?;
+    if !matches!(op, "trash" | "restore" | "purge") {
+        app.checkpoint(id)?;
+    }
     if op == "absent" {
         files::absent(root, text(v, "path")?)?;
         return Ok(Value::Null);
@@ -68,18 +79,19 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
     }
     if op == "scan" || op == "folders" {
         let mut entries = if op == "folders" {
-            index::folders(root, &c.ignore)?
+            index::folders_until_pause(root, &c.ignore, &|| app.checkpoint(id))?
                 .into_iter()
                 .map(Value::String)
                 .collect::<Vec<_>>()
         } else {
-            index::scan(
+            index::scan_until_pause(
                 &mut db,
                 id,
                 root,
                 text(v, "path")?,
                 &c.ignore,
                 v["verify"] == true,
+                &|| app.checkpoint(id),
             )?
             .iter()
             .map(|e| json!(e))
@@ -93,6 +105,7 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
         });
         let mut hash = blake3::Hasher::new();
         for entry in &entries {
+            app.checkpoint(id)?;
             hash.update(&serde_json::to_vec(entry)?);
         }
         let digest = hash.finalize().to_hex().to_string();
@@ -203,6 +216,7 @@ async fn manifest(
     }
     let mut entries = vec![];
     for n in 0..meta["count"].as_u64().context("Missing count")? {
+        app.checkpoint(&j.root)?;
         let page = call(app, side, json!({"op":"page","id":meta["id"],"n":n})).await?;
         entries.extend(page.as_array().context("Invalid manifest")?.iter().cloned());
     }
@@ -211,6 +225,7 @@ async fn manifest(
 }
 async fn discover(app: &App, j: &Job) -> Result<()> {
     let (a, b) = tokio::try_join!(manifest(app, j, 0, true), manifest(app, j, 1, true))?;
+    app.checkpoint(&j.root)?;
     let mut dirs = BTreeMap::<String, u8>::new();
     let mut db = app.db()?;
     let tx = db.transaction()?;
@@ -268,6 +283,7 @@ async fn scan(app: &App, j: &Job) -> Result<()> {
         }
     };
     let (a, b) = tokio::try_join!(fetch(0), fetch(1))?;
+    app.checkpoint(&j.root)?;
     if a.is_none() && b.is_none() {
         return Ok(());
     }
@@ -349,6 +365,7 @@ fn check(app: &App, j: &Job) -> Result<()> {
     let mut q = tx.prepare("SELECT path,a,b,base FROM pairs WHERE root=? AND parent=?")?;
     let mut rows = q.query((&j.root, &j.path))?;
     while let Some(r) = rows.next()? {
+        app.checkpoint(&j.root)?;
         let path: String = r.get(0)?;
         let a = decode(r.get(1)?)?;
         let b = decode(r.get(2)?)?;
@@ -420,6 +437,7 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
     let db = app.db()?;
     let mut chunks = stream::iter((start..entry.size).step_by(CHUNK))
         .map(|offset| async move {
+            app.checkpoint(&j.root)?;
             let bytes = if source == c.side {
                 let path = root.clone();
                 let e = entry.clone();
@@ -438,6 +456,7 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
         .buffered(3);
     while let Some(chunk) = chunks.next().await {
         let (offset, bytes) = chunk?;
+        app.checkpoint(&j.root)?;
         let end = offset + bytes.len() as u64;
         if source == c.side {
             network::chunk(app, &j.root, &j.id, offset, None, Some(bytes)).await?;
@@ -454,6 +473,7 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
     Ok(())
 }
 async fn transfer(app: &App, j: &Job) -> Result<()> {
+    app.checkpoint(&j.root)?;
     let source = j.body["source"].as_u64().context("Missing source")? as usize;
     let dest = 1 - source;
     let mut versions: [Option<Entry>; 2] = serde_json::from_value(j.body["versions"].clone())?;
@@ -482,6 +502,7 @@ async fn transfer(app: &App, j: &Job) -> Result<()> {
         if !entry.dir {
             copy_bytes(app, j, source, entry).await?
         }
+        app.checkpoint(&j.root)?;
         cmd["op"] = json!("commit");
         cmd["entry"] = json!(entry);
         let ack = call(app, dest, cmd).await?;
@@ -556,6 +577,7 @@ pub fn resolve(app: &App, c: &Config, viewer: usize, v: &Value) -> Result<Value>
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .context("Conflict changed; refresh")?;
+        app.checkpoint(&root)?;
         let mut body: Value = serde_json::from_str(&raw)?;
         let versions: [Option<Entry>; 2] = serde_json::from_value(body["versions"].clone())?;
         let mut both = false;
@@ -644,6 +666,10 @@ async fn process(app: &App, kind: &str) -> Result<bool> {
             if kind == "sync" {
                 info!(root=j.root,job=j.id,action=?j.body["action"],"Transfer acknowledged");
             }
+        }
+        Err(e) if e.is::<FolderPaused>() => {
+            app.db()?
+                .execute("UPDATE jobs SET status='ready' WHERE id=?", [&j.id])?;
         }
         Err(e) => {
             warn!(root = j.root, queue = kind, id = j.id, "Job failed: {e:#}");
@@ -817,17 +843,28 @@ async fn flush(app: &App) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(q);
             for (seq, id, path) in rows {
+                if local.paused(&id) {
+                    continue;
+                }
                 if let Ok(root) = c.root(&id) {
                     let root = &root.paths[c.side];
                     let dirs = if path == "/" {
-                        index::folders(root, &c.ignore)?
+                        index::folders_until_pause(root, &c.ignore, &|| local.checkpoint(&id))?
                     } else if path.starts_with("/move") {
                         vec![]
                     } else {
                         vec![path]
                     };
                     for folder in dirs {
-                        index::scan(&mut db, &id, root, &folder, &c.ignore, false)?;
+                        index::scan_until_pause(
+                            &mut db,
+                            &id,
+                            root,
+                            &folder,
+                            &c.ignore,
+                            false,
+                            &|| local.checkpoint(&id),
+                        )?;
                     }
                 }
                 put(&db, "offline_cursor", &seq.to_string())?;
@@ -867,7 +904,9 @@ async fn flush(app: &App) -> Result<()> {
                 }
                 tx.commit()?;
             }
-            call(app, side, json!({"op":"ack","seq":last[0]})).await?;
+            // A paused folder can leave holes in the outbox; acknowledge only delivered rows.
+            let ids: Vec<_> = rows.iter().map(|row| &row[0]).collect();
+            call(app, side, json!({"op":"ack","seq":last[0],"ids":ids})).await?;
             app.signal("all");
             if rows.len() < 1000 {
                 break;
@@ -883,6 +922,9 @@ fn schedule(app: &App, force: bool) -> Result<Duration> {
     db.execute("DELETE FROM pages WHERE stamp<?", [now() - 86400])?;
     if c.active() {
         for root in c.roots {
+            if root.paused {
+                continue;
+            }
             let key = format!("next:{}", root.id);
             let mut next = get(&db, &key)?
                 .unwrap_or_default()
@@ -938,7 +980,14 @@ pub fn start(app: App) {
                 let timer = tokio::time::sleep(delay);
                 tokio::pin!(timer);
                 loop {
-                    tokio::select! {_=&mut timer=>break,event=events.recv()=>if event.as_deref()==Ok("config")||event.is_err(){break 'timer}}
+                    tokio::select! {
+                        _=&mut timer=>break,
+                        event=events.recv()=>match event.as_deref(){
+                            Ok("config")|Err(_)=>break 'timer,
+                            Ok("schedule")=>break,
+                            _=>{}
+                        }
+                    }
                 }
             }
         }

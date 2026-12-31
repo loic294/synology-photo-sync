@@ -157,10 +157,13 @@ class Distribution(Workspace):
                     self.assertTrue(payload.getmember("bin/check-admin").mode & 0o100)
                     self.assertNotIn("ui/launch.cgi", payload.getnames())
                     name = re.search(r'dsmappname="([^"]+)"', info)[1]
-                    app = json.load(payload.extractfile("ui/config"))["TwinSync.js"][name]
+                    bundle = f"TwinSync-{entry['version']}.js"
+                    app = json.load(payload.extractfile("ui/config"))[bundle][name]
                     self.assertEqual(app["type"], "app")
                     self.assertEqual(app["appWindow"], name)
-                    self.assertIn(name.encode(), payload.extractfile("ui/TwinSync.js").read())
+                    shell = payload.extractfile(f"ui/{bundle}").read()
+                    self.assertIn(name.encode(), shell)
+                    self.assertNotIn(b"Open in browser", shell)
                     self.assertFalse(app["allUsers"])
 
     def test_live_https(self):

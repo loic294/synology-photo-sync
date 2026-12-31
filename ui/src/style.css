@@ -120,6 +120,7 @@ progress::-moz-progress-bar {background:var(--blue)}
 .tabs button {padding:11px 4px; color:var(--muted); font-weight:500; border-bottom:2px solid transparent}
 .tabs button[aria-current] {border-color:var(--blue); color:var(--blue)}
 .toolbar {margin:12px 0}
+.heading .toolbar {margin:0}
 page-controls {margin-left:auto; font-size:13px}
 .file-row,.conflict-row,.conflict-row button {display:flex; align-items:center; gap:12px; text-align:left}
 .file-row {padding:14px 18px; flex-wrap:wrap}

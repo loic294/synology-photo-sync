@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 DIST = ROOT / "dist"
 TARGETS = {"r1000": ("x86_64", 62), "rtd1296": ("aarch64", 183)}
-BUILD = 10
+BUILD = 11
 DESCRIPTION = "Bidirectional folder synchronization between two Synology NAS."
 
 
@@ -66,7 +66,13 @@ def icon(size):
 def package(arch, version, binary, icons):
     validate_elf(binary, TARGETS[arch][1])
     payload = {name: (HERE / name).read_bytes() for name in (
-        "port_conf/TwinSync.sc", "twinsync.conf", "ui/config", "ui/TwinSync.js")}
+        "port_conf/TwinSync.sc", "twinsync.conf")}
+    # DSM caches its window bundle separately from the embedded web app.
+    bundle = f"TwinSync-{version}.js"
+    config = json.loads((HERE / "ui/config").read_text())
+    config[bundle] = config.pop("TwinSync.js")
+    payload["ui/config"] = json.dumps(config).encode()
+    payload[f"ui/{bundle}"] = (HERE / "ui/TwinSync.js").read_bytes()
     payload["bin/check-admin"] = (HERE / "check-admin").read_bytes()
     payload["bin/twinsync"] = binary
     payload.update({f"ui/images/icon_{n}.png": data for n, data in icons.items()})

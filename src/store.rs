@@ -3,6 +3,14 @@ use tokio::sync::{broadcast, Notify};
 
 pub const QUEUES: [&str; 5] = ["folders", "files", "check", "sync", "conflicts"];
 pub const PENDING_IGNORE: &str = "pending_ignore";
+#[derive(Debug)]
+pub struct FolderPaused;
+impl std::fmt::Display for FolderPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Folder paused")
+    }
+}
+impl std::error::Error for FolderPaused {}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Peer {
     pub name: String,
@@ -15,6 +23,8 @@ pub struct Root {
     pub id: String,
     pub paths: [PathBuf; 2],
     pub hours: u64,
+    #[serde(default)]
+    pub paused: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Config {
@@ -49,6 +59,7 @@ pub struct Inner {
     pub online: std::sync::atomic::AtomicBool,
     pub config: Mutex<Config>,
     pub gate: tokio::sync::RwLock<()>,
+    pub pause_control: tokio::sync::Mutex<()>,
     pub sessions: Mutex<std::collections::HashMap<String, i64>>,
     pub client: Mutex<Option<(String, reqwest::Client)>>,
 }
@@ -69,6 +80,12 @@ impl App {
         CREATE TABLE IF NOT EXISTS jobs(seq INTEGER PRIMARY KEY,id TEXT UNIQUE,root TEXT,kind TEXT,path TEXT,body TEXT,status TEXT,bytes INTEGER DEFAULT 0,error TEXT DEFAULT '',again INTEGER DEFAULT 0, UNIQUE(root,kind,path));
         CREATE INDEX IF NOT EXISTS pending ON jobs(kind,status,seq);
         CREATE INDEX IF NOT EXISTS byroot ON jobs(root,kind,seq);
+        CREATE VIEW IF NOT EXISTS paused_roots AS
+            SELECT json_extract(value,'$.id') AS id
+            FROM json_each((SELECT value FROM settings WHERE key='config'),'$.roots')
+            WHERE json_extract(value,'$.paused')=1;
+        CREATE VIEW IF NOT EXISTS runnable_jobs AS
+            SELECT * FROM jobs WHERE status='ready' AND root NOT IN (SELECT id FROM paused_roots);
         CREATE TABLE IF NOT EXISTS pairs(root TEXT,path TEXT,parent TEXT,a TEXT,b TEXT,base TEXT,PRIMARY KEY(root,path));
         CREATE INDEX IF NOT EXISTS directory ON pairs(root,parent);
         CREATE TABLE IF NOT EXISTS totals(root TEXT PRIMARY KEY,a INTEGER DEFAULT 0,b INTEGER DEFAULT 0);
@@ -120,6 +137,7 @@ impl App {
             online: false.into(),
             config: Mutex::new(config),
             gate: Default::default(),
+            pause_control: Default::default(),
             sessions: Default::default(),
             client: Default::default(),
         }));
@@ -129,6 +147,40 @@ impl App {
     }
     pub fn config(&self) -> Result<Config> {
         Ok(self.config.lock().unwrap().clone())
+    }
+    pub fn paused(&self, id: &str) -> bool {
+        self.config
+            .lock()
+            .unwrap()
+            .roots
+            .iter()
+            .any(|r| r.id == id && r.paused)
+    }
+    pub fn checkpoint(&self, id: &str) -> Result<()> {
+        ensure!(!self.paused(id), FolderPaused);
+        Ok(())
+    }
+    // Hold the shared authority gate, not its exclusive side: a transfer may
+    // be many gigabytes long and needs to observe the pause between chunks.
+    pub fn set_paused(&self, id: &str, paused: bool) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let mut c = self.config()?;
+        let root = c
+            .roots
+            .iter_mut()
+            .find(|r| r.id == id)
+            .context("Unknown mapping")?;
+        root.paused = paused;
+        put(&tx, "config", &serde_json::to_string(&c)?)?;
+        tx.commit()?;
+        *self.config.lock().unwrap() = c;
+        self.signal(id);
+        if !paused {
+            self.signal("schedule");
+            self.signal("pull");
+        }
+        Ok(())
     }
     pub fn save(&self, c: &Config) -> Result<()> {
         put(&self.db()?, "config", &serde_json::to_string(c)?)?;
@@ -242,7 +294,7 @@ fn intersects(a: &str, b: &str) -> bool {
 }
 pub fn claim(db: &mut Connection, kind: &str) -> Result<Option<Job>> {
     if !db
-        .prepare("SELECT 1 FROM jobs WHERE kind=? AND status='ready'")?
+        .prepare("SELECT 1 FROM runnable_jobs WHERE kind=?")?
         .exists([kind])?
     {
         return Ok(None);
@@ -266,9 +318,8 @@ pub fn claim(db: &mut Connection, kind: &str) -> Result<Option<Job>> {
             }
         }
     }
-    let mut q = tx.prepare(
-        "SELECT id,root,path,body FROM jobs WHERE kind=? AND status='ready' ORDER BY seq",
-    )?;
+    let mut q =
+        tx.prepare("SELECT id,root,path,body FROM runnable_jobs WHERE kind=? ORDER BY seq")?;
     let mut rows = q.query([kind])?;
     let mut next = None;
     while let Some(r) = rows.next()? {

@@ -4,6 +4,15 @@ import {btn, empty, esc, number} from './components.js'
 import {confirmAction, mapping, wizard} from './forms.js'
 import {content, navigation} from './views.js'
 
+// A DSM desktop opened before build 8 may still own the old two-child wrapper.
+const frame = window.frameElement
+const legacyLink = frame?.previousElementSibling
+if (frame?.title === 'TwinSync' && legacyLink?.matches('a[target="_blank"]') &&
+    legacyLink.textContent.trim() === 'Open in browser' &&
+    ['/twinsync/', '/webman/3rdparty/TwinSync/launch.cgi'].includes(legacyLink.getAttribute('href'))) {
+  legacyLink.remove()
+}
+
 let messageTimer
 function notify(text) {
   const message = document.querySelector('#message')
@@ -222,7 +231,8 @@ class PhotoSync extends HTMLElement {
       case 'all': v.all = !v.all; v.selected.clear(); return this.render()
       case 'resolve': return this.resolve(id,choice)
       case 'add': case 'edit': return mapping(state,action === 'edit' ? current : null, data => this.change('root',data))
-      case 'scan': return this.change('scan',{root:v.root}).catch(e => notify(e.message))
+      case 'pause': case 'resume': case 'scan':
+        return this.change(action,{root:v.root}).catch(e => notify(e.message))
       case 'verify': return confirmAction('Verify all files?',`Rehash files under ${current.local} and ${current.remote}.`, 'Verify',
         () => this.change('verify',{root:v.root}))
       case 'handover': return confirmAction('Transfer coordinator role?',`${state.peer} will control all mappings, rules and queues. Keep both NAS online until this finishes.`, 'Transfer',

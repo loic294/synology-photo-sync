@@ -38,11 +38,13 @@ function status(roots, state, scoped = false) {
   const queues = roots.flatMap(r => r.queues)
   const active = queues.filter(q => q.active > 0).length
   const failed = queues.some(q => q.failed > 0)
-  const busy = queues.some(q => q.name !== 'conflicts' && q.total > q.done)
-  const [glyph, label, tone] = !state.online ? ['CloudOff','Offline','muted'] :
+  const paused = roots.some(r => r.paused)
+  const busy = roots.some(r => !r.paused && r.queues.some(q => q.name !== 'conflicts' && q.total > q.done))
+  const [glyph, label, tone] = scoped && paused ? ['Pause',active ? 'Pausing' : 'Paused','muted'] :
+    !state.online ? ['CloudOff','Offline','muted'] :
     failed ? ['CircleAlert','Queue needs attention','warning'] :
     errors ? ['CircleAlert','Conflicts','warning'] :
-    busy ? ['RefreshCw','Syncing','blue'] : ['CircleCheck','Completed','success']
+    busy ? ['RefreshCw','Syncing','blue'] : paused ? ['Pause','Folders paused','muted'] : ['CircleCheck','Completed','success']
   const nas = (name, side, key) => `<div>${icon('HardDrive', 28)}<div><strong>${esc(name)}</strong>
     <small>${side} · ${number(count(roots, key))} files</small></div></div>`
   return `<section class="status-card" style="color:var(--${tone})">
@@ -84,13 +86,16 @@ function home(state) {
         <h3>${icon('FolderSync', 21)}${esc(rootName(root))}${icon('ChevronRight')}</h3>
         <small>${esc(root.local)} ↔ ${esc(root.remote)}</small>
         ${meter(root.done,root.total,'Sync progress')}
-        <div>${number(root.done)} completed · ${number(pending(root))} syncing · ${number(root.conflicts)} conflicts</div>
+        <div>${root.paused ? 'Paused · ' : ''}${number(root.done)} completed · ${number(pending(root))} ${root.paused ? 'queued' : 'syncing'} · ${number(root.conflicts)} conflicts</div>
       </button>`).join('')}</div>`
 }
 
 function folder(state, root, view) {
   const {tab, queue} = view
-  const actions = state.coordinator ? btn('scan','Scan now','RefreshCw') : ''
+  const actions = state.coordinator ? `<div class="toolbar">
+    ${btn('scan','Scan now','RefreshCw','',disabled(root.paused))}
+    ${root.paused ? btn('resume','Restart','Play','primary') : btn('pause','Pause','Pause')}
+  </div>` : ''
   let body
   if (tab === 'status') {
     body = `${status([root], state, true)}<h2>Active queues</h2>${queueRows([root],true)}`
@@ -99,19 +104,20 @@ function folder(state, root, view) {
       <dt>${esc(state.name)}</dt><dd>${esc(root.local)}</dd>
       <dt>${esc(state.peer)}</dt><dd>${esc(root.remote)}</dd>
       <dt>Schedule</dt><dd>Every ${number(root.hours)} hours</dd></dl>
-      ${state.coordinator ? btn('edit','Edit mapping','FolderOpen') : ''}</section>
+      ${state.coordinator ? btn('edit','Edit mapping','FolderOpen','',disabled(root.paused)) : ''}</section>
       <section class="setting"><h2>Verify files</h2><p>Read every file again and compare its content hash across both NAS. This may take a while.</p>
-      ${state.coordinator ? btn('verify','Verify all files','ShieldCheck') : ''}</section>`
+      ${state.coordinator ? btn('verify','Verify all files','ShieldCheck','',disabled(root.paused)) : ''}</section>`
   } else if (tab === 'queues' && !queue) {
     body = queueRows([root],false)
   } else {
-    const controls = state.coordinator && queue !== 'conflicts' ?
+    const controls = state.coordinator && !root.paused && queue !== 'conflicts' ?
       btn('restart','Restart','RotateCcw') + btn('remove','Remove work','Trash2','danger') : ''
     body = tab === 'queues' ? `<div class="toolbar">${btn('back','Queues','ArrowLeft')}
-      <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : '<p>Transfers start in queue order.</p>'
+      <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : root.paused ? '' : '<p>Transfers start in queue order.</p>'
     body += list(state, view)
   }
   return `<div class="heading"><h1>${esc(rootName(root))}</h1>${actions}</div>
+    ${root.paused && tab !== 'status' ? '<p role="status">Paused · Queued work and transfer progress are saved.</p>' : ''}
     <nav class="tabs" aria-label="Folder">${['status','syncing','queues','settings'].map(t =>
       nav(tab === t, 'tab', t[0].toUpperCase()+t.slice(1), null, `data-tab="${t}"`)).join('')}</nav>${body}`
 }
@@ -156,7 +162,7 @@ function list(state, view) {
           ${comparison(item,'local',state.name)}${comparison(item,'remote',state.peer)}
           <div class="decisions"><strong>${count ? `Resolve ${number(count)} selected` : 'Resolve this conflict'}</strong>
           ${['local','remote','both'].map((choice,i) => btn('resolve',['Keep local','Keep remote','Keep both'][i],
-            null, '', `data-choice="${choice}" data-id="${esc(item.id)}" ${disabled(!state.online)}`)).join('')}</div>
+            null, '', `data-choice="${choice}" data-id="${esc(item.id)}" ${disabled(!state.online || state.roots.some(r => r.id === item.root && r.paused))}`)).join('')}</div>
         </div></div>`
   }
   return `<div class="toolbar">${pager}</div><section class="rows">${items.map(item => `

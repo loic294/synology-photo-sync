@@ -85,6 +85,7 @@ async function open(t, overrides = {}, width = 1200) {
       const body = req.postDataJSON()
       actions.push(body)
       if (body.action === 'ignore') return json({ignorePending:true})
+      if (['pause','resume'].includes(body.action)) state.roots.find(r => r.id === body.root).paused = body.action === 'pause'
       if (body.action === 'setup') return json({token:'pairing'})
       if (body.action === 'pair') Object.assign(state,fixture())
       return json({})
@@ -176,6 +177,21 @@ test('conflict details, lazy thumbnails, paged selection and 1,001 decisions', a
   assert.equal(new Set(actions.flatMap(a => a.ids)).size,1001)
 })
 
+test('folder controls pause and restart the same folder across tabs', async t => {
+  const {page,action,actions,fits} = await open(t,{},390)
+  await action('folder')
+  await action('pause')
+  await page.waitForSelector('.heading [data-action=resume]')
+  assert.ok(await page.locator('.heading [data-action=scan]').isDisabled())
+  await page.click('[data-tab=syncing]')
+  await page.getByText(/Paused · Queued work/).waitFor()
+  await fits()
+  await action('resume')
+  await page.waitForSelector('.heading [data-action=pause]')
+  assert.ok(await page.locator('.heading [data-action=scan]').isEnabled())
+  assert.deepEqual(actions,[{action:'pause',root:'root-1'},{action:'resume',root:'root-1'}])
+})
+
 test('replica hides coordinator actions and can resolve a conflict at phone width', async t => {
   const {page,action,actions,confirm,fits} = await open(t,{coordinator:false},375)
   await fits()
@@ -183,6 +199,7 @@ test('replica hides coordinator actions and can resolve a conflict at phone widt
   assert.ok(await page.locator('textarea').isDisabled())
   assert.equal(await page.locator('[data-action=handover],[data-action=add]').count(),0)
   await action('folder')
+  assert.equal(await page.locator('[data-action=pause],[data-action=resume]').count(),0)
   await page.click('[data-tab=queues]')
   await page.click('[data-queue=sync]')
   await page.waitForSelector('.transfer')

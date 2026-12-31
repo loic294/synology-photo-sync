@@ -91,7 +91,9 @@ fn response(r: Result<Value>) -> Response {
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => {
-            let code = if e.to_string() == "Unauthorized" {
+            let code = if e.is::<FolderPaused>() {
+                StatusCode::CONFLICT
+            } else if e.to_string() == "Unauthorized" {
                 StatusCode::UNAUTHORIZED
             } else {
                 StatusCode::BAD_REQUEST
@@ -228,6 +230,7 @@ async fn chunk(
             "Stale coordinator"
         );
         let root = c.root(&q.root)?.paths[c.side].clone();
+        a.checkpoint(&q.root)?;
         let read = h
             .get("content-type")
             .is_some_and(|v| v == "application/json");
@@ -289,6 +292,14 @@ async fn peer(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Respo
             }
             if op == "validate" {
                 return validate(&a, text(&v, "path")?);
+            }
+            if op == "folder-pause" {
+                let _serial = a.pause_control.lock().await;
+                a.set_paused(
+                    text(&v, "root")?,
+                    v["paused"].as_bool().context("Expected pause state")?,
+                )?;
+                return Ok(json!({}));
             }
             let app = a.clone();
             tokio::task::spawn_blocking(move || engine::local(&app, &c, &v)).await?
@@ -415,6 +426,43 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
         async {
             session(&a, bearer(&h))?;
             let op = text(&v, "action")?;
+            if matches!(op, "pause" | "resume") {
+                let _guard = a
+                    .gate
+                    .try_read()
+                    .context("Settings are changing. Retry shortly.")?;
+                let _serial = a.pause_control.lock().await;
+                let c = a.config()?;
+                ensure!(c.active(), "Coordinator only");
+                let root = text(&v, "root")?;
+                c.root(root)?;
+                let paused = op == "pause";
+                // Stop dispatch first. On restart release the receiver before
+                // waking local workers so a resumed chunk cannot race the peer.
+                if paused {
+                    a.set_paused(root, true)?;
+                }
+                if a.connected() {
+                    let command = json!({"op":"folder-pause","root":root,"paused":paused});
+                    let result = tokio::time::timeout(Duration::from_secs(8), rpc(&a, command))
+                        .await
+                        .context("Peer did not confirm the change")
+                        .and_then(|r| r);
+                    if let Err(e) = result {
+                        a.signal("reconnect");
+                        return Err(e.context(
+                            "Folder remains paused. Reconnecting to synchronize the peer",
+                        ));
+                    }
+                } else {
+                    // A connection still fetching settings may have read the previous state.
+                    a.signal("reconnect");
+                }
+                if !paused {
+                    a.set_paused(root, false)?;
+                }
+                return Ok(json!({"paused":paused}));
+            }
             if op == "ignore" {
                 let rules = serde_json::from_value(v["ignore"].clone())?;
                 tokio::task::spawn_blocking(move || a.queue_ignore(rules)).await??;
@@ -465,6 +513,7 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
                 let mut id = uid();
                 if let Some(existing) = v["id"].as_str() {
                     let r = c.root(existing)?;
+                    ensure!(!r.paused, "Restart this folder before editing its mapping");
                     if r.paths == paths {
                         id = r.id.clone()
                     }
@@ -481,10 +530,16 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
                 if let Some(old) = v["id"].as_str().filter(|s| *s != id) {
                     a.db()?.execute("DELETE FROM jobs WHERE root=?", [old])?;
                 }
-                c.roots.push(Root { id, paths, hours });
+                c.roots.push(Root {
+                    id,
+                    paths,
+                    hours,
+                    paused: false,
+                });
                 a.save(&c)?;
             } else {
                 let r = c.root(text(&v, "root")?)?;
+                ensure!(!r.paused, "Restart this folder before changing its queues");
                 let db = a.db()?;
                 match op {
                     "scan" | "verify" => {
@@ -545,7 +600,7 @@ fn snapshot(a: &App, side: usize) -> Result<Value> {
             queues.push(json!({"name":kind,"total":pending+done,"done":done,"active":active,"failed":failed}));
         }
         let counts = [x, y];
-        roots.push(json!({"id":r.id,"local":r.paths[side],"remote":r.paths[1-side],"hours":r.hours,"files":counts[side],"remoteFiles":counts[1-side],"total":queues[3]["total"],"done":queues[3]["done"],"conflicts":queues[4]["total"],"queues":queues}));
+        roots.push(json!({"id":r.id,"paused":r.paused,"local":r.paths[side],"remote":r.paths[1-side],"hours":r.hours,"files":counts[side],"remoteFiles":counts[1-side],"total":queues[3]["total"],"done":queues[3]["done"],"conflicts":queues[4]["total"],"queues":queues}));
     }
     let peer = c.peer.as_ref().map(|p| p.name.as_str()).unwrap_or("");
     let address = if side == c.side {

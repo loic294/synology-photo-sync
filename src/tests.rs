@@ -74,6 +74,60 @@ fn pending_ignore_survives_restart_without_discarding_conflicts() -> Result<()> 
 }
 
 #[test]
+fn paused_root_skips_all_queues_and_retains_conflicts_and_dirty_events() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::open(dir.path().to_owned())?;
+    let mut config = app.config()?;
+    config.roots.push(Root {
+        id: "photos".into(),
+        paths: ["/a".into(), "/b".into()],
+        hours: 24,
+        paused: false,
+    });
+    app.save(&config)?;
+    let mut db = app.db()?;
+    for kind in QUEUES {
+        enqueue(&db, "photos", kind, "first", &Value::Null)?;
+        enqueue(&db, "other", kind, "second", &Value::Null)?;
+    }
+    db.execute_batch("INSERT INTO dirty(root,path) VALUES('photos','first'),('other','second');")?;
+    app.set_paused("photos", true)?;
+    for kind in &QUEUES[..4] {
+        assert_eq!(claim(&mut db, kind)?.unwrap().root, "other");
+        assert!(claim(&mut db, kind)?.is_none());
+    }
+    let c = app.config()?;
+    assert_eq!(
+        engine::local(&app, &c, &json!({"op":"dirty"}))?,
+        json!([[2, "other", "second"]])
+    );
+    let id: String = db.query_row(
+        "SELECT id FROM jobs WHERE root='photos' AND kind='conflicts'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        engine::resolve(&app, &c, 0, &json!({"ids":[id],"choice":"local"}))
+            .unwrap_err()
+            .to_string()
+            .contains("paused")
+    );
+    app.set_paused("photos", false)?;
+    engine::local(&app, &c, &json!({"op":"ack","ids":[2],"seq":2}))?;
+    assert_eq!(
+        engine::local(&app, &c, &json!({"op":"dirty"}))?,
+        json!([[1, "photos", "first"]])
+    );
+    for kind in &QUEUES[..4] {
+        assert_eq!(claim(&mut db, kind)?.unwrap().root, "photos");
+    }
+    assert!(db
+        .prepare("SELECT 1 FROM jobs WHERE id=? AND status='manual'")?
+        .exists([id])?);
+    Ok(())
+}
+
+#[test]
 fn restart_recovers_in_flight_work_and_preserves_path_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = App::open(dir.path().to_owned())?;
@@ -116,6 +170,7 @@ fn manifest_pages_are_bounded_and_repeat_scan_only_returns_confirmation() -> Res
         id: "r".into(),
         paths: [root.clone(), root],
         hours: 24,
+        paused: false,
     });
     let mut scan = json!({"op":"scan","root":"r","path":""});
     let response = engine::local(&app, &c, &scan)?;

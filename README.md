@@ -57,6 +57,16 @@ Do not lower DSM's trust settings.
    Coordinator handover requires both instances online; never force a second
    coordinator during an outage.
 
+### Pause a shared folder
+
+On the coordinator, select the folder and choose **Pause** beside **Scan now**.
+Both NAS stop processing that folder's queues at safe boundaries. An in-flight
+chunk or atomic file operation may finish. Changes are still recorded, but no
+new jobs run for that folder. Other folders continue normally. **Restart**
+resumes the saved queue and staged transfers without resetting progress or
+resolving conflicts. The pause survives package restarts and coordinator
+handover. An offline peer receives the current state when it reconnects.
+
 One-sided changes propagate after initial agreement. Modification time is a
 cache hint, not a conflict. Creation time uses a logical override when a copy has
 a new filesystem birth time. Files removed or replaced by TwinSync go first

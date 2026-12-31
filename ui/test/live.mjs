@@ -64,6 +64,16 @@ try {
   assert.equal(await page.getByRole('link',{name:'Open in browser'}).count(), 0)
   const windowBody = page.locator('v-app-window')
   assert.deepEqual(await windowBody.locator('iframe').boundingBox(), await windowBody.boundingBox())
+  // Simulate a DSM desktop retaining the pre-upgrade window component.
+  await windowBody.evaluate(el => {
+    el.innerHTML = `<div style="height:100%;display:flex;flex-direction:column">
+      <a href="/twinsync/" target="_blank" style="padding:6px 12px">Open in browser</a>
+      <iframe title="TwinSync" src="/twinsync/" style="width:100%;flex:1;min-height:0;border:0"></iframe>
+    </div>`
+  })
+  await frame.getByRole('heading',{name:'Home'}).waitFor()
+  assert.equal(await windowBody.locator('a').count(),0)
+  assert.deepEqual(await windowBody.locator('iframe').boundingBox(),await windowBody.boundingBox())
   const standalone = await context.newPage()
   await standalone.goto(`${desktop}/twinsync/`)
   await standalone.getByRole('heading',{name:'Home'}).waitFor()

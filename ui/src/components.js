@@ -1,14 +1,14 @@
 import {
   ArrowLeft, ArrowLeftRight, ArrowRight, Camera, Check, ChevronLeft, ChevronRight,
   CircleAlert, CircleCheck, CloudOff, CloudSync, File, FileCheck, Files, Film, Folder,
-  FolderOpen, FolderSync, HardDrive, House, ListOrdered, Plus, RefreshCw, RotateCcw,
+  FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
   Settings, ShieldCheck, Trash2, X, createElement,
 } from 'lucide'
 import {request} from './api.js'
 
 const icons = {ArrowLeft, ArrowLeftRight, ArrowRight, Camera, Check, ChevronLeft, ChevronRight,
   CircleAlert, CircleCheck, CloudOff, CloudSync, File, FileCheck, Files, Film, Folder,
-  FolderOpen, FolderSync, HardDrive, House, ListOrdered, Plus, RefreshCw, RotateCcw,
+  FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
   Settings, ShieldCheck, Trash2, X}
 
 export const icon = (name, size = 17) => createElement(icons[name], {

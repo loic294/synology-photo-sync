@@ -122,6 +122,7 @@ pub async fn chunk(
         req = req.json(entry.context("No file requested")?)
     }
     let r = req.send().await?;
+    ensure!(r.status() != reqwest::StatusCode::CONFLICT, FolderPaused);
     ensure!(
         r.status().is_success(),
         "Chunk rejected: {}",
@@ -150,6 +151,7 @@ pub async fn post(app: &App, p: &Peer, path: &str, v: &Value) -> Result<Value> {
         .json(v)
         .send()
         .await?;
+    ensure!(r.status() != reqwest::StatusCode::CONFLICT, FolderPaused);
     let ok = r.status().is_success();
     let val = r.json::<Value>().await?;
     ensure!(ok, "Peer: {}", val["error"]);
@@ -281,7 +283,7 @@ pub async fn incoming(app: App, mut ws: WebSocket) -> Result<()> {
                 None|Some(Err(_))|Some(Ok(Message::Close(_)))=>break,
                 _=>{}
             },
-            event=events.recv()=>if event.as_deref()==Ok("config") || event.is_err() {break},
+            event=events.recv()=>if matches!(event.as_deref(),Ok("config"|"reconnect")|Err(_)) {break},
             _=tokio::time::sleep(Duration::from_secs(25))=>if ws.send(Message::Ping(vec![].into())).await.is_err(){break}
         }
     }

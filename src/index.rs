@@ -175,11 +175,21 @@ fn visit(
     Ok(())
 }
 
-pub fn folders(root: &Path, ignore: &[String]) -> Result<Vec<String>> {
+#[cfg(test)]
+fn folders(root: &Path, ignore: &[String]) -> Result<Vec<String>> {
+    folders_until_pause(root, ignore, &|| Ok(()))
+}
+
+pub fn folders_until_pause(
+    root: &Path,
+    ignore: &[String],
+    checkpoint: &dyn Fn() -> Result<()>,
+) -> Result<Vec<String>> {
     let rules = patterns(ignore)?;
     let mut result = vec![String::new()];
     let mut next = 0;
     while next < result.len() {
+        checkpoint()?;
         let folder = result[next].clone();
         let start = result.len();
         visit(root, &folder, &rules, true, |relative, _| {
@@ -192,7 +202,8 @@ pub fn folders(root: &Path, ignore: &[String]) -> Result<Vec<String>> {
     Ok(result)
 }
 
-fn digest(path: &Path, expected: &str) -> Result<String> {
+fn digest(path: &Path, expected: &str, checkpoint: &dyn Fn() -> Result<()>) -> Result<String> {
+    use std::io::Read;
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -203,7 +214,17 @@ fn digest(path: &Path, expected: &str) -> Result<String> {
         "file changed before hashing"
     );
     let mut hasher = blake3::Hasher::new();
-    let bytes = std::io::copy(&mut file, &mut hasher)?;
+    let mut bytes = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        checkpoint()?;
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        bytes += n as u64;
+    }
     ensure!(
         bytes == start.len() && stamp(&file.metadata()?) == expected,
         "file changed during hashing"
@@ -232,13 +253,26 @@ pub fn remember(db: &Connection, id: &str, root: &Path, entry: &Entry) -> Result
     Ok(())
 }
 
-pub fn scan(
+#[cfg(test)]
+fn scan(
     db: &mut Connection,
     id: &str,
     root: &Path,
     folder: &str,
     ignore: &[String],
     verify: bool,
+) -> Result<Vec<Entry>> {
+    scan_until_pause(db, id, root, folder, ignore, verify, &|| Ok(()))
+}
+
+pub fn scan_until_pause(
+    db: &mut Connection,
+    id: &str,
+    root: &Path,
+    folder: &str,
+    ignore: &[String],
+    verify: bool,
+    checkpoint: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<Entry>> {
     let rules = patterns(ignore)?;
     let key = root.as_os_str().as_bytes();
@@ -276,6 +310,7 @@ pub fn scan(
             "SELECT created FROM index_birth WHERE mapping=?1 AND root=?2 AND identity=?3",
         )?;
         visit(root, folder, &rules, false, |path, m| {
+            checkpoint()?;
             let current = stamp(&m);
             let cached = old.remove(&path).filter(|(s, _)| *s == current);
             let dir = m.is_dir();
@@ -284,7 +319,7 @@ pub fn scan(
             } else if let Some((_, hash)) = cached.as_ref().filter(|_| !verify) {
                 hash.clone()
             } else {
-                digest(&root.join(&path), &current)?
+                digest(&root.join(&path), &current, checkpoint)?
             };
             let created = birth
                 .query_row(params![id, key, identity(&m)], |row| {

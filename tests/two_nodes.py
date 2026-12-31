@@ -132,6 +132,66 @@ def proxy_browser(node):
         server.wait(timeout=5)
 
 
+def pause_folder(a,b):
+    a.action("pair",address=b.address,token=b.invite,coordinator=True)
+    wait(lambda:a.api("state")["online"])
+    other = [n.share.parent / ("other-" + n.share.name) for n in (a,b)]
+    for folder in other:
+        folder.mkdir()
+    a.action("root",local=str(a.share),remote=str(b.share),hours=24)
+    wait(lambda:a.api("state")["online"])
+    root=a.api("state")["roots"][0]["id"]
+    a.action("root",local=str(other[0]),remote=str(other[1]),hours=24)
+    wait(lambda:a.api("state")["online"])
+
+    def status(node):
+        return next(r for r in node.api("state")["roots"] if r["id"]==root)
+
+    def stopped():
+        state=status(a)
+        return state["paused"] and not any(q["active"] for q in state["queues"])
+
+    try:
+        b.action("pause",root=root)
+    except AssertionError as e:
+        assert "Coordinator only" in str(e)
+    else:
+        raise AssertionError("Replica paused the folder")
+    with (b.share/"large").open("wb") as file:
+        file.truncate(256*1024*1024)
+        file.seek(-4,2)
+        file.write(b"done")
+    def partial():
+        return any(p.stat().st_size>0 for p in (a.share/".twinsync").glob("*.part"))
+    wait(partial)
+    a.action("pause",root=root)
+    wait(stopped)
+    assert status(b)["paused"]
+    stage=next((a.share/".twinsync").glob("*.part"))
+    offset=stage.stat().st_size
+    assert 0<offset<(b.share/"large").stat().st_size
+    def queued():
+        return next(i for i in a.api(f"list?queue=sync&root={root}")["items"] if i["path"]=="large")
+    job=queued()
+    assert job["bytes"]==offset
+    (a.share/"local").write_text("a")
+    (b.share/"remote").write_text("b")
+    (other[1]/"unaffected").write_text("other")
+    wait(lambda:(other[0]/"unaffected").exists())
+    assert not (a.share/"remote").exists() and not (b.share/"local").exists()
+    assert stage.stat().st_size==offset
+    a.stop()
+    a.start()
+    wait(lambda:a.api("state")["online"])
+    assert stopped() and queued()["id"]==job["id"] and stage.stat().st_size==offset
+    a.action("resume",root=root)
+    wait(lambda:(a.share/"large").exists() and (b.share/"local").exists() and (a.share/"remote").exists())
+    assert not status(b)["paused"] and not status(a)["conflicts"]
+    with (a.share/"large").open("rb") as file:
+        file.seek(-4,2)
+        assert file.read()==b"done"
+
+
 def exercise(a, b):
     a.action("pair", address=b.address.replace("https://", "http://"), token=b.invite, coordinator=True)
     wait(lambda: a.api("state")["online"] and b.api("state")["online"])
@@ -268,7 +328,10 @@ if __name__ == "__main__":
         try:
             for name in ("alpha", "beta"):
                 nodes.append(Node(base, name))
-            (large_transfer if os.getenv("TWINSYNC_LARGE_TEST") else exercise)(*nodes)
+            if os.getenv("TWINSYNC_PAUSE_TEST"):
+                pause_folder(*nodes)
+            else:
+                (large_transfer if os.getenv("TWINSYNC_LARGE_TEST") else exercise)(*nodes)
             print("Two-node sync passed")
         except Exception:
             for node in nodes:
