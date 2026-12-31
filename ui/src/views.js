@@ -171,6 +171,11 @@ function settings(state) {
       ${state.coordinator ? `<button class="btn primary" ${disabled(state.ignorePending)}>Save patterns</button>` : ''}</form></section>`
 }
 
+function direction(state, view, item) {
+  if (view.tab !== 'syncing' || item.sourceLocal == null) return ''
+  return item.sourceLocal ? `${state.name} → ${state.peer}` : `${state.peer} → ${state.name}`
+}
+
 function rowProgress(item, view) {
   if (view.tab === 'syncing') {
     return `${meter(item.bytes,item.size,'Bytes transferred')}<small>${bytes(item.bytes)} / ${bytes(item.size)}</small>`
@@ -222,7 +227,7 @@ function list(state, view) {
   return `<div class="toolbar">${pager}</div><section class="rows">${items.map(item => `
     <div class="file-row">${trash ? icon('Trash2',22) : view.queue !== 'sync' ? icon('Folder',22) : preview(item)}<div class="file-info"><strong>${esc(item.path || '/')}</strong>
     <small>${trash ? `${esc(state.roots.find(r => r.id === item.root)?.local)}${item.modified == null ? '' : ` · Modified ${esc(new Date(item.modified).toLocaleString())}`}` :
-      [item.action,item.status].filter(Boolean).map(esc).join(' · ')}</small>${item.error ? `<p class="error">${esc(item.error)}</p>` : ''}</div>
+      [item.action,item.status,direction(state,view,item)].filter(Boolean).map(esc).join(' · ')}</small>${item.error ? `<p class="error">${esc(item.error)}</p>` : ''}</div>
     ${trash ? `<span>${bytes(item.size)}</span>${btn('restore','Restore','RotateCcw','',`data-id="${esc(item.id)}"`)}
       ${btn('purge','Purge','Trash2','danger',`data-id="${esc(item.id)}"`)}` :
       `<div class="transfer">${rowProgress(item,view)}</div>`}

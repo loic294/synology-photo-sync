@@ -70,7 +70,8 @@ file and byte progress across all pages, including files already in sync.
 Speed averages acknowledged bytes in both directions over the last 5 seconds.
 Time remaining refreshes every 15 seconds during active transfers using that
 rate and the remaining bytes, excluding metadata-only
-operations. Each file also has its own progress bar.
+operations. Each file has its own progress bar and shows the source → destination
+instance names beside its status.
 
 ### Pause a shared folder
 

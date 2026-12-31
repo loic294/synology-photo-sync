@@ -806,6 +806,7 @@ fn items(a: &App, side: usize, q: View) -> Result<Value> {
         out.push(
             json!({"id":id,"root":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,
             "action":b["action"],"size":b["versions"][source]["size"].as_u64().unwrap_or(0),
+            "sourceLocal":b["source"].as_u64().map(|s| s == side as u64),
             "bytes":r.get::<_,i64>(4)?,"filesDone":count.done,"filesTotal":count.total,
             "status":r.get::<_,String>(5)?,"error":r.get::<_,String>(6)?,
             "local":b["versions"][side],"remote":b["versions"][1-side]}),

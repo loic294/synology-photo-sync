@@ -290,10 +290,13 @@ test('queue details report file counts while Syncing reports transfer bytes', as
   }
   assert.equal(await summary.locator('progress').getAttribute('value'),'10485760')
   await page.waitForLoadState('networkidle')
-  const faster = {state,list:{total:1,items:[file(0)],transfer:{done:20971520,total:41943040,bytesPerSecond:2097152}}}
+  const items = [true,false].map((sourceLocal,i) => ({...file(i),sourceLocal,action:'create',status:'running'}))
+  const faster = {state,list:{total:2,items,transfer:{done:20971520,total:41943040,bytesPerSecond:2097152}}}
   await page.evaluate(() => { performance.now = () => 14999 })
   push(faster)
   await summary.getByText('16.78 Mbps').waitFor()
+  assert.deepEqual(await page.locator('.file-info small').allTextContents(),
+    ['create · running · Studio → Archive','create · running · Archive → Studio'])
   assert.ok((await summary.innerText()).includes('Time remaining: 30s'))
   await page.evaluate(() => { performance.now = () => 15000 })
   push(faster)
