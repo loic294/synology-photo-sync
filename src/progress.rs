@@ -15,7 +15,7 @@ pub struct Progress {
     transfers: HashMap<String, VecDeque<(Instant, u64)>>,
 }
 
-const WINDOW: Duration = Duration::from_millis(2500);
+const WINDOW: Duration = Duration::from_secs(5);
 
 impl Progress {
     pub fn record_transfer(&mut self, root: &str, bytes: u64, now: Instant) {

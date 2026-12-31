@@ -164,11 +164,11 @@ fn speed_is_a_per_folder_sliding_window() {
     p.record_transfer("a", 1_000_000, start);
     p.record_transfer("b", 10_000_000, start);
     p.record_transfer("a", 1_500_000, start + Duration::from_secs(1));
-    let (rate, expiry) = p.rate("a", start + Duration::from_millis(2499));
-    assert_eq!(rate, 1_000_000.);
-    assert_eq!(expiry, Some(start + Duration::from_millis(2500)));
-    assert_eq!(p.rate("a", start + Duration::from_millis(2500)).0, 600_000.);
-    assert_eq!(p.rate("a", start + Duration::from_millis(3500)), (0., None));
+    let (rate, expiry) = p.rate("a", start + Duration::from_millis(4999));
+    assert_eq!(rate, 500_000.);
+    assert_eq!(expiry, Some(start + Duration::from_secs(5)));
+    assert_eq!(p.rate("a", start + Duration::from_secs(5)).0, 300_000.);
+    assert_eq!(p.rate("a", start + Duration::from_secs(6)), (0., None));
 }
 
 #[test]

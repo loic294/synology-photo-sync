@@ -98,11 +98,17 @@ function duration(seconds) {
   return `${number(Math.floor(s / 3600))}h ${Math.floor(s / 60) % 60}m`
 }
 
-function transferSummary(state, root, transfer) {
+function transferSummary(state, root, view) {
+  const transfer = view.list?.transfer
   const rate = state.online && !root.paused && pending(root) ? transfer?.bytesPerSecond || 0 : 0
   const remaining = transfer ? transfer.total - transfer.done : null
+  if (!state.online || root.paused || !pending(root) || remaining === 0) {
+    view.estimate = null
+  } else if (rate && (!view.estimate || performance.now() >= view.estimate.refreshAt)) {
+    view.estimate = {text:duration(remaining / rate), refreshAt:performance.now() + 15_000}
+  }
   const eta = root.paused ? 'Paused' : !state.online ? 'Offline' : !pending(root) ? '—' :
-    remaining === 0 ? 'Finishing…' : rate > 0 ? duration(remaining / rate) : 'Estimating…'
+    remaining === 0 ? 'Finishing…' : rate ? view.estimate.text : 'Estimating…'
   const done = transfer?.total ? transfer.done : root.done
   const total = transfer?.total || root.total
   const percent = total ? Math.min(100,Math.floor(100 * done / total)) : 0
@@ -111,7 +117,7 @@ function transferSummary(state, root, transfer) {
       <span>${transfer ? `${bytes(transfer.done)} / ${bytes(transfer.total)}` : 'Calculating size…'}</span>
       <strong>${percent}%</strong></div>
     ${meter(done,total,'Folder transfer progress')}
-    <div><span title="Average over the last 2.5 seconds">${(rate * 8 / 1e6).toFixed(2)} Mbps</span>
+    <div><span title="Average over the last 5 seconds">${(rate * 8 / 1e6).toFixed(2)} Mbps</span>
       <span>Time remaining: ${eta}</span></div>
   </section>`
 }
@@ -139,7 +145,7 @@ function folder(state, root, view) {
     const controls = state.coordinator && !root.paused && queue !== 'conflicts' ?
       btn('restart','Restart','RotateCcw') + btn('remove','Remove work','Trash2','danger') : ''
     body = tab === 'queues' ? `<div class="toolbar">${btn('back','Queues','ArrowLeft')}
-      <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : transferSummary(state, root, view.list?.transfer)
+      <h3>${queues[queue][0]}</h3><span class="push"></span>${controls}</div>` : transferSummary(state, root, view)
     if (queue === 'files' || queue === 'folders') body += '<p>Counts include files on both NAS. Each copy is counted once.</p>'
     body += list(state, view)
   }

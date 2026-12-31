@@ -280,6 +280,7 @@ test('queue details report file counts while Syncing reports transfer bytes', as
   await action('back')
   await page.click('[data-queue=sync]')
   await page.getByText('0 / 1 file',{exact:true}).waitFor()
+  await page.evaluate(() => { performance.now = () => 0 })
   await page.click('[data-tab=syncing]')
   await page.getByText('256 B / 1 KiB').waitFor()
   assert.equal(await bar.getAttribute('max'),'1024')
@@ -289,6 +290,14 @@ test('queue details report file counts while Syncing reports transfer bytes', as
   }
   assert.equal(await summary.locator('progress').getAttribute('value'),'10485760')
   await page.waitForLoadState('networkidle')
+  const faster = {state,list:{total:1,items:[file(0)],transfer:{done:20971520,total:41943040,bytesPerSecond:2097152}}}
+  await page.evaluate(() => { performance.now = () => 14999 })
+  push(faster)
+  await summary.getByText('16.78 Mbps').waitFor()
+  assert.ok((await summary.innerText()).includes('Time remaining: 30s'))
+  await page.evaluate(() => { performance.now = () => 15000 })
+  push(faster)
+  await summary.getByText('Time remaining: 10s').waitFor()
   push({state,list:{total:1,items:[file(0)],transfer:{done:10485760,total:41943040,bytesPerSecond:0}}})
   await summary.getByText('Time remaining: Estimating…').waitFor()
   assert.ok((await summary.innerText()).includes('0.00 Mbps'))
