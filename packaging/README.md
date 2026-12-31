@@ -150,8 +150,11 @@ sudo -u TwinSync /usr/syno/bin/synoacltool -get "$PWD/.twinsync"
 
 Build `0.1.0-14` and later check DSM ACLs when group or other mode bits are set.
 The ACL must identify the TwinSync owner and grant it read, write and traverse
-access without granting others access. The check accepts multiple inheritance
-levels and the optional dashed separator after `Owner:`. For an ACL entry
+access. From `0.1.0-18`, grants to other named users and groups are allowed
+when inherited (`level` greater than zero), including PhotoStation. A direct
+grant to another account or an `everyone` grant is still rejected. An inherited
+grant may expose staged files and recovery copies to that user or group.
+The check accepts the optional dashed separator after `Owner:`. For an ACL entry
 error, compare the line number in **Logs** on the receiver with the command
 output. TwinSync does not include account names or raw ACL entries in the log.
 If the tool fails or its output is ambiguous, the package stops the

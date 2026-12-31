@@ -82,15 +82,18 @@ cache hint, not a conflict. Creation time uses a logical override when a copy ha
 a new filesystem birth time. Files removed or replaced by TwinSync go first
 to `.twinsync` in the mapped root. When the share's existing `#recycle` is
 accessible, look there for `TwinSync-<operation-id>-<name>`; otherwise use
-**Recovery** on the receiving NAS. Private copies have no automatic expiry.
+**Recovery** on the receiving NAS. Retained copies have no automatic expiry.
 Restore refuses to overwrite an existing path. Only purge copies you no longer
 need. Deletions by other applications are outside TwinSync's control.
 
 TwinSync requires `.twinsync` to belong to the package account and be on the
 mapped filesystem. When DSM reports group or other permissions (for example
 `777`), TwinSync checks the directory's Synology ACL instead of assuming it
-is public. Direct or inherited grants to `TwinSync` alone are supported.
-Unverifiable permissions and grants to other accounts stop the transfer.
+is public. TwinSync must have its own read, write and traverse grant. Named
+users and groups, including PhotoStation, may inherit access from the share.
+They may be able to read or modify partial transfers and recovery copies.
+Direct grants to other accounts, grants to everyone and unverifiable ACLs
+stop the transfer.
 TwinSync does not change ACLs or ownership. Existing conflicts need manual
 resolution; retry one known missing file from the NAS with the original first.
 

@@ -187,7 +187,7 @@ fn checked_store(root: &Path, acl_tool: &Path) -> Result<File> {
         check_dsm_access(&dir, acl_tool).inspect_err(|error| {
             tracing::warn!(
                 mode = format_args!("{:o}", meta.mode() & 0o777),
-                "Private staging ACL check failed: {error:#}"
+                "Staging ACL check failed: {error:#}"
             );
         })?;
     }
@@ -279,10 +279,14 @@ fn verify_acl_entry(line: &str) -> Result<bool> {
         .strip_suffix(')')
         .and_then(|s| s.rsplit_once("(level:"))
         .context("Invalid .twinsync ACL level")?;
-    ensure!(
-        index.trim().parse::<u32>().is_ok() && level.trim().parse::<u32>().is_ok(),
-        "Invalid .twinsync ACL index or level"
-    );
+    index
+        .trim()
+        .parse::<u32>()
+        .context("Invalid .twinsync ACL index")?;
+    let level = level
+        .trim()
+        .parse::<u32>()
+        .context("Invalid .twinsync ACL level")?;
     let fields: Vec<_> = entry.trim().split(':').collect();
     let [kind, name, effect, rights, inheritance] = fields.as_slice() else {
         anyhow::bail!("Unrecognized .twinsync ACL entry")
@@ -297,20 +301,25 @@ fn verify_acl_entry(line: &str) -> Result<bool> {
             && inheritance.bytes().all(|b| b"fdin-".contains(&b)),
         "Invalid .twinsync ACL permissions"
     );
-    // Denials never grant access. Do not infer group membership or assume
-    // that an inherited grant to someone else is cancelled by a denial.
+    let package_user = *kind == "user" && *name == "TwinSync";
     if *effect == "deny" {
         ensure!(
-            !(*kind == "user" && *name == "TwinSync") && *kind != "everyone",
+            !package_user && *kind != "everyone",
             "Cannot confirm TwinSync access with an explicit .twinsync ACL denial"
         );
         return Ok(false);
     }
+    ensure!(*effect == "allow", "Unknown .twinsync ACL effect");
     ensure!(
-        *effect == "allow" && *kind == "user" && *name == "TwinSync",
-        ".twinsync ACL is not private: expected grants only to the TwinSync user"
+        matches!(*kind, "user" | "group") && !name.trim().is_empty(),
+        "Expected a named user or group for .twinsync access"
     );
-    Ok(rights.starts_with("rwx") && !inheritance.contains('i'))
+    // Inherited share access is allowed, but cannot establish the package's own rights.
+    ensure!(
+        package_user || level > 0,
+        "Only TwinSync may have a direct grant on .twinsync (level 0)"
+    );
+    Ok(package_user && rights.starts_with("rwx") && !inheritance.contains('i'))
 }
 
 // Use the pinned directory for enumeration too. Stop at the first entry
@@ -877,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn inherited_dsm_grants_can_establish_private_staging() -> Result<()> {
+    fn staging_accepts_inherited_share_grants_but_requires_twinsync_access() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
@@ -886,12 +895,14 @@ mod tests {
         fs::set_permissions(&store_path, fs::Permissions::from_mode(0o777))?;
         let acl = "ACL version: 1\nArchive: is_inherit,is_support_ACL\nOwner: [TwinSync(user)]\n\
             --------------------- \n\
+            [4] user:PhotoStation:allow:rwxpdDaARWcCo:fd-- (level:4)\n\
+            [4] group:administrators:allow:rwxpdDaARWc--:fd-- (level:1)\n\
             [5] user:TwinSync:allow:rwxpdDaARWc--:fd-- (level:4)\n\
             [5] user:TwinSync:allow:rwxpdDaARWc--:fd-- (level:3)\n";
         verify_acl(&acl.replace("--------------------- ", ""))?;
         verify_acl(acl)?;
         let error = verify_acl(&format!("{acl}unexpected private account")).unwrap_err();
-        assert!(error.to_string().contains("line 7"));
+        assert!(error.to_string().contains("line 9"));
         assert!(!format!("{error:#}").contains("private account"));
         let tool = root.join("synoacltool");
         fs::write(&tool, format!("#!/bin/sh\nset -eu\ntest \"$1\" = -get\ntest \"$2\" = .\ntest -f ../synoacltool\nprintf '%s' '{acl}'\n"))?;
@@ -912,7 +923,12 @@ mod tests {
             format!("{acl}---------------------\n"),
             format!("{acl}-----[6] group:users:allow:r-x----------:fd-- (level:1)\n"),
             format!("{acl}[6] user:TwinSync:deny:-w-----------:---- (level:0)\n"),
-            format!("{acl}[6] group:users:allow:r-x----------:fd-- (level:1)\n"),
+            acl.replace("level:4", "level:0"),
+            acl.replace("level:1", "level:0"),
+            acl.replace("level:4", "level:invalid"),
+            acl.replace("user:PhotoStation", "user:"),
+            acl.replace("user:PhotoStation", "unknown:PhotoStation"),
+            format!("{acl}[7] everyone::allow:rwxpdDaARWc--:fd-- (level:4)\n"),
             format!("{acl}[7] everyone::allow:rwxpdDaARWc--:fd-- (level:0)\n"),
             format!("{acl}unrecognized entry\n"),
             String::new(),

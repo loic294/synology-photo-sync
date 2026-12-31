@@ -196,7 +196,7 @@ export function content(state, view) {
   if (view.scope === 'settings') return settings(state)
   if (view.scope === 'home') return home(state)
   if (view.scope === 'conflicts') return `<h1>Conflicts</h1>${list(state,view)}`
-  if (view.scope === 'trash') return `<h1>Recovery</h1><p>Private copies on ${esc(state.name)} remain here until you restore or permanently purge them.</p>${list(state,view)}`
+  if (view.scope === 'trash') return `<h1>Recovery</h1><p>Copies on ${esc(state.name)} remain here until you restore or permanently purge them. Users and services with inherited share permissions may also have access.</p>${list(state,view)}`
   const root = state.roots.find(r => r.id === view.root)
   return root ? folder(state, root, view) : empty('Folder unavailable', 'Choose another folder from the sidebar.', 'Folder')
 }
