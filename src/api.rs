@@ -54,7 +54,9 @@ pub async fn serve_desktop(app: App, path: PathBuf) -> Result<()> {
     // DSM's nginx runs as a different user. Only the browser routes are exposed;
     // requests still require an administrator ticket or an authenticated session.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-    let desktop = browser_routes().route("/api/dsm-login", post(dsm_login));
+    let desktop = browser_routes()
+        .route("/api/dsm-login", post(dsm_login))
+        .route("/api/log-view", route(log_view));
     axum::serve(listener, desktop.with_state(app)).await?;
     Ok(())
 }
@@ -175,6 +177,124 @@ async fn dsm_login(State(a): State<App>, h: HeaderMap, Json(_): Json<Value>) -> 
     }.await;
     ([("cache-control", "no-store")], response(result)).into_response()
 }
+#[derive(Deserialize)]
+struct LogQuery {
+    limit: usize,
+}
+
+async fn log_view(State(app): State<App>, h: HeaderMap, Query(query): Query<LogQuery>) -> Response {
+    let result: Result<Value> = async {
+        session(&app, bearer(&h))?;
+        let dir = app.data.join("logs");
+        let text = tokio::task::spawn_blocking(move || recent_logs(&dir, query.limit)).await??;
+        Ok(json!({"text":text}))
+    }
+    .await;
+    ([("cache-control", "no-store")], response(result)).into_response()
+}
+
+// Read backwards in blocks so a short tail never loads an entire day's log.
+fn recent_logs(dir: &Path, limit: usize) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure!(
+        matches!(limit, 100 | 500 | 1000 | 5000),
+        "Unsupported log line count"
+    );
+    let mut files = vec![];
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(date) = name.to_str().and_then(|n| n.strip_prefix("sync.")) else {
+            continue;
+        };
+        if date.len() == 10
+            && date.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+            && entry.file_type()?.is_file()
+        {
+            files.push(entry.path());
+        }
+    }
+    files.sort_unstable();
+    let mut remaining = limit;
+    let mut output = Vec::new();
+    for path in files.iter().rev().take(7) {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let mut end = file.metadata()?.len();
+        if end == 0 {
+            continue;
+        }
+        let mut last = true;
+        while end > 0 && remaining > 0 {
+            let size = end.min(64 * 1024) as usize;
+            end -= size as u64;
+            file.seek(SeekFrom::Start(end))?;
+            let mut block = vec![0; size];
+            file.read_exact(&mut block)?;
+            if last && block.last() != Some(&b'\n') {
+                output.push(b'\n');
+            }
+            for &byte in block.iter().rev() {
+                if byte == b'\n' && !last {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                last = false;
+                output.push(byte);
+            }
+            ensure!(
+                output.len() <= 16 * 1024 * 1024,
+                "Log selection exceeds 16 MiB. Select fewer lines."
+            );
+        }
+        if remaining == 0 {
+            break;
+        }
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    output.reverse();
+    Ok(String::from_utf8_lossy(&output).into_owned())
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn tail_spans_rotations_and_preserves_complete_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(recent_logs(root, 100)?.is_empty());
+        assert!(recent_logs(root, 101).is_err());
+        let lines: Vec<_> = (0..5100)
+            .map(|n| format!("line {n}: {}\n", "é".repeat(38)))
+            .collect();
+        std::fs::write(root.join("sync.2026-01-01"), lines[..5050].concat())?;
+        std::fs::write(
+            root.join("sync.2026-01-02"),
+            lines[5050..].concat().trim_end(),
+        )?;
+        std::fs::write(root.join("sync.2026-01-03"), "")?;
+        std::fs::write(root.join("sync.private"), "not a log")?;
+        std::os::unix::fs::symlink(root.join("sync.private"), root.join("sync.2026-01-04"))?;
+        for limit in [100, 500, 1000, 5000] {
+            assert_eq!(recent_logs(root, limit)?, lines[5100 - limit..].concat());
+        }
+        Ok(())
+    }
+}
+
 async fn logs(
     State(a): State<App>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,

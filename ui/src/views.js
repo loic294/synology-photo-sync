@@ -22,6 +22,7 @@ export function navigation(state, view) {
       ${nav(scope === 'conflicts', 'conflicts', 'Conflicts', 'CircleAlert', '', total ? `<b>${number(total)}</b>` : '')}
       ${nav(scope === 'settings', 'settings', 'Settings', 'Settings')}
       ${nav(scope === 'trash', 'trash', 'Recovery', 'Trash2')}
+      ${nav(scope === 'logs', 'logs', 'Logs', 'FileText')}
     </nav>
     <div class="folder-title"><h3>Shared folders</h3>
       ${state.coordinator && state.paired ? btn('add', '', 'Plus', 'square', 'aria-label="Add folder" title="Add folder"') : ''}</div>
@@ -194,6 +195,7 @@ function list(state, view) {
 }
 
 export function content(state, view) {
+  if (view.scope === 'logs') return `<log-viewer data-nas="${esc(state.name)}"></log-viewer>`
   if (view.scope === 'settings') return settings(state)
   if (view.scope === 'home') return home(state)
   if (view.scope === 'conflicts') return `<h1>Conflicts</h1>${list(state,view)}`

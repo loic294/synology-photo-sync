@@ -1,13 +1,13 @@
 import {
   ArrowLeft, ArrowLeftRight, ArrowRight, Camera, Check, ChevronLeft, ChevronRight,
-  CircleAlert, CircleCheck, CloudOff, CloudSync, File, FileCheck, Files, Film, Folder,
+  CircleAlert, CircleCheck, CloudOff, CloudSync, Download, File, FileCheck, FileText, Files, Film, Folder,
   FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
   Settings, ShieldCheck, Trash2, X, createElement,
 } from 'lucide'
 import {request} from './api.js'
 
 const icons = {ArrowLeft, ArrowLeftRight, ArrowRight, Camera, Check, ChevronLeft, ChevronRight,
-  CircleAlert, CircleCheck, CloudOff, CloudSync, File, FileCheck, Files, Film, Folder,
+  CircleAlert, CircleCheck, CloudOff, CloudSync, Download, File, FileCheck, FileText, Files, Film, Folder,
   FolderOpen, FolderSync, HardDrive, House, ListOrdered, Pause, Play, Plus, RefreshCw, RotateCcw,
   Settings, ShieldCheck, Trash2, X}
 
@@ -47,6 +47,62 @@ class PageControls extends HTMLElement {
   }
 }
 customElements.define('page-controls', PageControls)
+
+class LogViewer extends HTMLElement {
+  connectedCallback() {
+    this.innerHTML = `<div class="heading"><h1>Logs</h1>
+      <div class="toolbar">
+        <label>Latest lines <select class="select">${[100,500,1000,5000].map(n =>
+          `<option value="${n}">${number(n)}</option>`).join('')}</select></label>
+        <button class="btn" type="button">${icon('RefreshCw')}Refresh</button>
+        <button class="btn primary" type="button" disabled>${icon('Download')}Export</button>
+      </div></div>
+      <p role="status"></p>
+      <pre tabindex="0" aria-label="Log entries" hidden></pre>
+      <small>Logs may include file paths and network addresses. Review them before sharing.</small>`
+    this.limit = this.querySelector('select')
+    this.output = this.querySelector('pre')
+    this.status = this.querySelector('[role=status]')
+    const [refresh, download] = this.querySelectorAll('button')
+    this.download = download
+    refresh.onclick = this.limit.onchange = () => this.load()
+    download.onclick = () => {
+      const blob = new Blob([this.output.textContent], {type:'text/plain;charset=utf-8'})
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = `TwinSync-${this.dataset.nas.replace(/[^\w.-]/g,'_')}-${this.timestamp}.txt`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    }
+    this.load()
+  }
+
+  disconnectedCallback() { this.controller?.abort() }
+
+  async load() {
+    this.controller?.abort()
+    this.controller = new AbortController()
+    const {signal} = this.controller
+    this.download.disabled = true
+    this.output.hidden = true
+    this.output.textContent = ''
+    this.status.textContent = 'Loading logs…'
+    try {
+      const {text} = await request('log-view', {query:{limit:this.limit.value},signal})
+      if (signal.aborted) return
+      this.timestamp = new Date().toISOString().replace(/[:.]/g,'-')
+      this.output.textContent = text
+      this.output.hidden = !text
+      this.download.disabled = !text
+      const count = text.match(/\n/g)?.length || 0
+      this.status.textContent = `${this.dataset.nas} · ${text ? `${number(count)} ${count === 1 ? 'line' : 'lines'} · Newest at bottom` : 'No log entries yet.'}`
+      this.output.scrollTop = this.output.scrollHeight
+    } catch (error) {
+      if (!signal.aborted) this.status.textContent = `Could not load logs: ${error.message}`
+    }
+  }
+}
+customElements.define('log-viewer', LogViewer)
 
 const observer = new IntersectionObserver(entries => {
   for (const {target, isIntersecting} of entries) {

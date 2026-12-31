@@ -60,6 +60,8 @@ try {
   await frame.locator('nav [data-action="conflicts"]').click()
   await frame.locator('.conflict-row').first().waitFor()
   assert.equal(await frame.locator('.conflict-row').count(), 1)
+  await frame.locator('[data-action=logs]').click()
+  await frame.locator('log-viewer pre').getByText(/Starting TwinSync/).waitFor()
   assert.equal(page.context().pages().length, 1)
   assert.equal(await page.getByRole('link',{name:'Open in browser'}).count(), 0)
   const windowBody = page.locator('v-app-window')
@@ -89,6 +91,7 @@ try {
   assert.equal((await page.request.get(`${desktop}/twinsync/`)).headers()['content-security-policy'], "frame-ancestors 'self'")
   assert.equal((await page.request.get(`${desktop}/twinsync/api/state`)).status(),401)
   assert.equal((await page.request.get(`${desktop}/twinsync/api/logs`)).status(),404)
+  assert.equal((await page.request.get(`${desktop}/twinsync/api/log-view?limit=100`)).status(),401)
   assert.equal((await page.request.post(`${desktop}/twinsync/peer`)).status(),404)
   assert.deepEqual(errors, [])
 } finally {

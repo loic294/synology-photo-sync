@@ -99,6 +99,12 @@ and `cargo build --release` followed by
 The latter transfers a sparse 10 GB source to a real staged copy; allow disk
 space for both. Local results do not predict NAS throughput.
 
+Open **Logs** on either NAS to see its own latest 100, 500, 1,000 or 5,000
+lines, newest at the bottom. **Refresh** reloads the selected tail. **Export**
+downloads the displayed snapshot as UTF-8 text without fetching newer lines.
+Review paths and addresses before sharing. The viewer is available only to
+signed-in DSM administrators and limits each snapshot to 16 MiB.
+
 Logs rotate daily under the package data directory (`logs/`, seven files).
 Local agents can read `GET /api/logs?filter=<text>` on the service HTTPS port
 from loopback with the private `diagnostics.token` as a bearer credential.

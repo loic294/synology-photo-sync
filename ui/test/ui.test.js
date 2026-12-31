@@ -66,6 +66,10 @@ async function open(t, overrides = {}, width = 1200) {
     }
     if (req.headers().authorization !== 'Bearer session') errors.push('Missing authorization')
     if (pathname === '/api/state') return json(state)
+    if (pathname === '/api/log-view') {
+      const limit = Number(searchParams.get('limit'))
+      return json({text:Array.from({length:limit},(_,i)=>`Entry ${i+1} <example>\n`).join('')})
+    }
     if (pathname === '/api/browse') {
       const path = searchParams.get('path')
       if (!path) return json({paths:['/volume1'],selectable:false})
@@ -195,6 +199,29 @@ test('queue details report file counts while Syncing reports transfer bytes', as
   await page.click('[data-tab=syncing]')
   await page.getByText('256 B / 1 KiB').waitFor()
   assert.equal(await bar.getAttribute('max'),'1024')
+})
+
+test('local logs show the selected tail and export exactly the visible snapshot', async t => {
+  const {page,action,requests,fits} = await open(t,{coordinator:false},390)
+  await action('logs')
+  await page.getByText(/100 lines · Newest/).waitFor()
+  await fits()
+  for (const limit of [500,1000,5000]) {
+    await page.getByLabel('Latest lines').selectOption(String(limit))
+    await page.getByText(`${limit.toLocaleString()} lines · Newest`,{exact:false}).waitFor()
+  }
+  const output = page.locator('log-viewer pre')
+  assert.equal(await output.locator('example').count(),0)
+  assert.equal((await output.textContent()).trimEnd().split('\n').length,5000)
+  const download = page.waitForEvent('download')
+  await page.getByRole('button',{name:'Export'}).click()
+  const file = await download
+  assert.match(file.suggestedFilename(),/^TwinSync-Studio-.*\.txt$/)
+  assert.equal(await readFile(await file.path(),'utf8'),await output.textContent())
+  assert.equal(requests.filter(p=>p==='/api/log-view').length,4)
+  await page.getByRole('button',{name:'Refresh'}).click()
+  await page.getByText(/5,000 lines · Newest/).waitFor()
+  assert.equal(requests.filter(p=>p==='/api/log-view').length,5)
 })
 
 test('folder controls pause and restart the same folder across tabs', async t => {

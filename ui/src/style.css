@@ -78,6 +78,10 @@ article {padding:30px clamp(20px,3.2vw,54px) 60px; max-width:1440px; margin:auto
 #connection:not(:empty),.ticket {background:#fff6df; color:#804009; padding:12px 20px}
 .heading {justify-content:space-between; margin-bottom:14px}
 .heading h1 {margin:0}
+log-viewer {display:block; min-width:0}
+log-viewer label {display:flex; align-items:center; gap:8px}
+log-viewer .select {width:96px}
+log-viewer pre {margin:14px 0; height:clamp(240px,calc(100dvh - 210px),80dvh); overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; border-radius:8px; padding:16px; background:#152636; color:#e5eef6; font:13px/1.6 ui-monospace,monospace}
 .summary,.rows,.folder-card,.split {border:1px solid var(--line); border-radius:8px}
 .status-card {display:flex; align-items:center; gap:18px; padding:20px; margin-bottom:16px; border:1px solid var(--line); border-radius:8px; flex-wrap:wrap}
 .status-card strong {font-size:22px}

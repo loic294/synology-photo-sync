@@ -93,6 +93,7 @@ class PhotoSync extends HTMLElement {
   async load() {
     this.unsubscribe?.()
     const version = ++this.generation
+    if (this.view.scope === 'logs') return
     const {root, ...query} = this.query()
     const scope = root || (this.view.scope === 'trash' ? 'settings' : this.view.scope)
     try {
@@ -210,7 +211,7 @@ class PhotoSync extends HTMLElement {
     const item = v.list?.items.find(i => i.id === id)
     switch (action) {
       case 'retry': return this.open()
-      case 'home': case 'settings': return this.go({scope:action})
+      case 'home': case 'settings': case 'logs': return this.go({scope:action})
       case 'trash': case 'conflicts': return this.go({scope:action,queue:action})
       case 'root-conflicts': return this.go({scope:'folder',root:v.root,tab:'queues',queue:'conflicts'})
       case 'folder': return this.go({scope:'folder',root})
