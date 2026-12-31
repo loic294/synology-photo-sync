@@ -73,6 +73,11 @@ rate and the remaining bytes, excluding metadata-only
 operations. Each file has its own progress bar and shows the source → destination
 instance names beside its status.
 
+Up to five files can transfer while up to five others await destination
+verification. A full byte bar means the bytes have arrived, not that the file
+is complete. TwinSync waits for a matching hash receipt before counting it
+as completed or starting another operation on an overlapping path.
+
 ### Pause a shared folder
 
 On the coordinator, select the folder and choose **Pause** beside **Scan now**.

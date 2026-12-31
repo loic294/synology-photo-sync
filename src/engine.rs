@@ -3,8 +3,10 @@ use futures_util::{stream, StreamExt};
 use network::rpc;
 use notify::{RecursiveMode, Watcher};
 use std::collections::{BTreeMap, BTreeSet};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub const CHUNK: usize = 4 * 1024 * 1024;
+const PARALLELISM: usize = 5;
 fn path_for<'a>(c: &'a Config, v: &Value) -> Result<&'a Path> {
     let p = &c.root(text(v, "root")?)?.paths[c.side];
     ensure!(
@@ -589,7 +591,12 @@ async fn copy_bytes(app: &App, j: &Job, source: usize, entry: &Entry) -> Result<
     }
     Ok(())
 }
-async fn transfer(app: &App, j: &Job) -> Result<()> {
+async fn transfer(
+    app: &App,
+    j: &Job,
+    send: SemaphorePermit<'_>,
+    confirmations: &Semaphore,
+) -> Result<()> {
     app.checkpoint(&j.root)?;
     let source = j.body["source"].as_u64().context("Missing source")? as usize;
     let dest = 1 - source;
@@ -616,8 +623,12 @@ async fn transfer(app: &App, j: &Job) -> Result<()> {
         cmd["to"] = j.body["to"].clone();
         call(app, dest, cmd).await?;
     } else if let Some(entry) = &versions[source] {
+        let _confirmation;
         if !entry.dir {
-            copy_bytes(app, j, source, entry).await?
+            copy_bytes(app, j, source, entry).await?;
+            // Keep the job running (and its paths reserved) until the receipt is verified.
+            _confirmation = confirmations.acquire().await?;
+            drop(send);
         }
         app.checkpoint(&j.root)?;
         cmd["op"] = json!("commit");
@@ -760,7 +771,13 @@ fn fail(app: &App, j: &Job, error: &str) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-async fn process(app: &App, kind: &str) -> Result<bool> {
+async fn process(
+    app: &App,
+    kind: &str,
+    slots: &Semaphore,
+    confirmations: &Semaphore,
+) -> Result<bool> {
+    let slot = slots.acquire().await?;
     let _guard = app.gate.read().await;
     let c = app.config()?;
     if !c.active() || !app.connected() {
@@ -776,7 +793,7 @@ async fn process(app: &App, kind: &str) -> Result<bool> {
         "folders" => discover(app, &j).await,
         "files" => scan(app, &j).await,
         "check" => check(app, &j),
-        "sync" => transfer(app, &j).await,
+        "sync" => transfer(app, &j, slot, confirmations).await,
         _ => unreachable!(),
     };
     match result {
@@ -1071,26 +1088,34 @@ pub(crate) fn schedule(app: &App, force: bool) -> Result<Duration> {
     }
     Ok(Duration::from_secs(wait as u64))
 }
-pub fn start(app: App) {
-    for kind in &QUEUES[..4] {
-        for _ in 0..5 {
-            let a = app.clone();
-            tokio::spawn(async move {
-                loop {
-                    let notified = a.work.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    match process(&a, kind).await {
-                        Ok(false) => notified.await,
-                        Ok(true) => {}
-                        Err(e) => {
-                            warn!("{kind}: {e:#}");
-                            tokio::time::sleep(Duration::from_secs(2)).await
-                        }
+pub(crate) fn start_workers(app: &App, kind: &'static str) {
+    let slots = Arc::new(Semaphore::new(PARALLELISM));
+    let confirmation_slots = if kind == "sync" { PARALLELISM } else { 0 };
+    let confirmations = Arc::new(Semaphore::new(confirmation_slots));
+    for _ in 0..PARALLELISM + confirmation_slots {
+        let a = app.clone();
+        let slots = slots.clone();
+        let confirmations = confirmations.clone();
+        tokio::spawn(async move {
+            loop {
+                let notified = a.work.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match process(&a, kind, &slots, &confirmations).await {
+                    Ok(false) => notified.await,
+                    Ok(true) => {}
+                    Err(e) => {
+                        warn!("{kind}: {e:#}");
+                        tokio::time::sleep(Duration::from_secs(2)).await
                     }
                 }
-            });
-        }
+            }
+        });
+    }
+}
+pub fn start(app: App) {
+    for kind in &QUEUES[..4] {
+        start_workers(&app, kind);
     }
     let a = app.clone();
     tokio::spawn(async move {

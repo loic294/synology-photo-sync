@@ -45,11 +45,15 @@ fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("Missing {k}"))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn install_tls_provider() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
-        .map_err(|_| anyhow::anyhow!("TLS provider already set"))?;
+        .map_err(|_| anyhow::anyhow!("TLS provider already set"))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    install_tls_provider()?;
     let data = PathBuf::from(std::env::var("TWINSYNC_DATA")?);
     ensure!(data.is_absolute(), "Data directory must be absolute");
     unsafe {

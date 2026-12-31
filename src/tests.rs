@@ -41,6 +41,117 @@ fn comparison_uses_common_version_not_modification_time() {
     assert_eq!(engine::decide(None, Some(&base), None), Some("b"));
 }
 
+#[tokio::test]
+async fn sixth_file_sends_while_five_receipts_are_pending() -> Result<()> {
+    use axum::{routing::post, Json, Router};
+    use tokio::sync::{mpsc, Semaphore};
+
+    install_tls_provider()?;
+    let dir = tempfile::tempdir()?;
+    let app = App::open(dir.path().to_owned())?;
+    let tls = network::tls(&app).await?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let mut config = app.config()?;
+    config.peer = Some(Peer {
+        name: "Receiver".into(),
+        address: format!("https://{}", listener.local_addr()?),
+        cert: network::certificate(&app)?,
+        key: uid(),
+    });
+    config.roots.push(Root {
+        id: "r".into(),
+        paths: [dir.path().into(), "/other".into()],
+        hours: 24,
+        paused: false,
+    });
+    app.save(&config)?;
+    app.online.store(true, std::sync::atomic::Ordering::Release);
+    let receipts = Arc::new(Semaphore::new(0));
+    let gate = receipts.clone();
+    let (sent, mut chunks) = mpsc::unbounded_channel();
+    let (waiting, mut commits) = mpsc::unbounded_channel();
+    let router = Router::new()
+        .route(
+            "/chunk",
+            post(move |bytes: axum::body::Bytes| async move {
+                sent.send(bytes).unwrap();
+            }),
+        )
+        .route(
+            "/peer",
+            post(move |Json(cmd): Json<Value>| {
+                let gate = gate.clone();
+                let waiting = waiting.clone();
+                async move {
+                    match cmd["op"].as_str().unwrap() {
+                        "resume" => Json(json!(0)),
+                        "commit" => {
+                            waiting.send(()).unwrap();
+                            gate.acquire().await.unwrap().forget();
+                            Json(cmd["entry"]["hash"].clone())
+                        }
+                        _ => panic!("Unexpected operation"),
+                    }
+                }
+            }),
+        );
+    tokio::spawn(axum_server::from_tcp_rustls(listener, tls)?.serve(router.into_make_service()));
+    let db = app.db()?;
+    for n in 0..6u8 {
+        let path = format!("{n}.jpg");
+        std::fs::write(dir.path().join(&path), [n])?;
+        let entry = Entry {
+            path: path.clone(),
+            modified: None,
+            size: 1,
+            ..file("expected")
+        };
+        enqueue(
+            &db,
+            "r",
+            "sync",
+            &path,
+            &json!({"action":"create","source":0,"versions":[entry,null]}),
+        )?;
+    }
+    engine::start_workers(&app, "sync");
+    let limit = Duration::from_secs(4);
+    for _ in 0..5 {
+        tokio::time::timeout(limit, commits.recv())
+            .await
+            .context("Five commits did not arrive")?
+            .unwrap();
+    }
+    let mut received = Vec::new();
+    for _ in 0..6 {
+        received.push(
+            tokio::time::timeout(limit, chunks.recv())
+                .await
+                .with_context(|| {
+                    format!(
+                        "Only {} files sent while five receipts were blocked",
+                        received.len()
+                    )
+                })?
+                .unwrap()[0],
+        );
+    }
+    received.sort();
+    assert_eq!(received, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(file_counts(&db, "r")?, (0, 6));
+    assert!(commits.try_recv().is_err());
+    let mut events = app.events.subscribe();
+    receipts.add_permits(6);
+    tokio::time::timeout(limit, async {
+        while file_counts(&db, "r").unwrap() != (6, 0) {
+            events.recv().await.unwrap();
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[test]
 fn pending_ignore_survives_restart_without_discarding_conflicts() -> Result<()> {
     let dir = tempfile::tempdir()?;
