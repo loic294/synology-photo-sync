@@ -89,9 +89,11 @@ def exercise(a, b):
     assert conflicts["total"] == 1, conflicts
     if os.getenv("TWINSYNC_BROWSER_TEST"):
         ticket = secrets.token_hex(32)
+        nonce = secrets.token_hex(32)
+        (b.data / ("frame-" + nonce)).write_text(f"{a.port}\n")
         (b.data / ("login-" + ticket)).write_text("test-admin\n")
         subprocess.run(["node", "ui/test/live.mjs"], check=True, timeout=30,
-                       env=dict(os.environ, TEST_LOGIN=json.dumps([b.address, ticket])))
+                       env=dict(os.environ, TEST_LOGIN=json.dumps([b.address, ticket, nonce, a.address])))
     b.action("resolve", choice="both", ids=[conflicts["items"][0]["id"]])
     wait(lambda: len(list(a.share.glob("conflict*.txt"))) == 2)
     for node in a, b:

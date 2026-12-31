@@ -102,8 +102,12 @@ the package on the NAS.
    via an independent trusted channel at pairing. Never send pairing or login tokens
    in issue reports. If the handoff expires, relaunch from DSM.
 
-The [DSM launch entry](https://help.synology.com/developer-guide/integrate_dsm/config.html)
-opens `ui/launch.cgi`, not a public admin URL. The CGI requires HTTPS, runs Synology's
+The [DSM desktop app](https://help.synology.com/developer-guide/synology_package/package_tgz/launch_app.html)
+uses DSM's Vue `v-app-window` and loads `ui/launch.cgi` inside it. If the browser
+blocks the embedded service (for example, an untrusted certificate), choose
+**Open in browser** in the window or visit `/webman/3rdparty/TwinSync/launch.cgi`
+on the DSM HTTPS origin. Verify the certificate as described above.
+The CGI requires HTTPS, runs Synology's
 [authenticate.cgi](https://help.synology.com/developer-guide/integrate_dsm/web_authentication.html)
 with the DSM request environment and compares the user's numeric groups to the local
 `administrators` GID. The menu visibility setting alone is not authorization.
@@ -116,6 +120,10 @@ Service contract: cwd and `TWINSYNC_DATA` are the absolute path to
 `TWINSYNC_PORT` defaults to 8743. The launcher reads decimal `port` there for
 custom listeners. The CGI creates `login-<64 lowercase hex digits>` with mode
 0600 and DSM username plus newline, then redirects using `#login=<token>`.
+An embedded launch also creates a separate short-lived `frame-<nonce>` grant for
+the DSM HTTPS port. The service permits framing only by that port on the same
+hostname. Standalone pages deny framing. A proxy must preserve the external DSM
+host and port. Reopen the DSM window rather than reloading a consumed grant.
 The service must accept it only once, within 60 seconds. The URL fragment must
 not be logged. Check `service.log` and private `logs/` for startup errors.
 

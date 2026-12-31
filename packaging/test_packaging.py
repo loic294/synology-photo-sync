@@ -56,6 +56,17 @@ class Launcher(Workspace):
         (self.work / "port").write_text("9843\n")
         self.assertIn(":9843/#login=", self.launch())
 
+    def test_window_handoff(self):
+        self.env.update(QUERY_STRING="window=1", HTTP_HOST="nas.example:5001")
+        response = self.launch()
+        self.assertIn("frame-ancestors 'self'", response)
+        nonce, ticket = re.search(r":8743/window/([a-f0-9]{64})#login=([a-f0-9]{64})", response).groups()
+        self.assertNotEqual(nonce, ticket)
+        self.assertEqual((self.work / f"frame-{nonce}").read_text(), "5001\n")
+        self.assertNotIn("nas.example", response)
+        self.env["HTTP_HOST"] = "nas.example:5001;*"
+        self.assertIn("403", self.launch())
+
     def test_fail_closed(self):
         self.assertIn("403", self.launch(user=""))
         self.assertIn("403", self.launch(groups="1101 1010"))
@@ -157,7 +168,11 @@ class Distribution(Workspace):
                     validate_elf(payload.extractfile("bin/twinsync").read(), machine)
                     self.assertIn(b"8743/tcp", payload.extractfile(service).read())
                     self.assertTrue(payload.getmember("ui/launch.cgi").mode & 0o100)
-                    app = json.load(payload.extractfile("ui/config"))[".url"]["com.twinsync.Admin"]
+                    name = re.search(r'dsmappname="([^"]+)"', info)[1]
+                    app = json.load(payload.extractfile("ui/config"))["TwinSync.js"][name]
+                    self.assertEqual(app["type"], "app")
+                    self.assertEqual(app["appWindow"], name)
+                    self.assertIn(name.encode(), payload.extractfile("ui/TwinSync.js").read())
                     self.assertFalse(app["allUsers"])
 
     def test_live_https(self):

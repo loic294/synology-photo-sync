@@ -1,11 +1,13 @@
 {
-  ".url": {
-    "com.twinsync.Admin": {
-      "type": "url",
+  "TwinSync.js": {
+    "SYNO.SDS.App.TwinSync.Instance": {
+      "type": "app",
+      "appWindow": "SYNO.SDS.App.TwinSync.Instance",
+      "allowMultiInstance": false,
+      "hidden": false,
       "title": "TwinSync",
       "desc": "Manage synchronization",
       "icon": "images/icon_{0}.png",
-      "url": "3rdparty/TwinSync/launch.cgi",
       "allUsers": false
     }
   }

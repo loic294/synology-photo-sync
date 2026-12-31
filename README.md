@@ -24,7 +24,9 @@ Do not lower DSM's trust settings.
 
 ## Pairing and operation
 
-1. Open TwinSync from DSM as an administrator on each NAS. Give each a distinct
+1. Open TwinSync from DSM as an administrator on each NAS. Starting with build
+   `0.1.0-2`, TwinSync opens in a resizable DSM window. **Open in browser** keeps
+   the standalone view available. Give each NAS a distinct
    name and its own reachable HTTPS origin, including the port (default 8743).
    If changing the port, restart before pairing. Allow both directions.
 2. Copy the second NAS's one-use invitation to the first over a trusted channel.
