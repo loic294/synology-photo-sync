@@ -38,7 +38,10 @@ Do not lower DSM's trust settings.
    NAS, select the coordinator and pair once. The token includes the TLS identity.
    Before pairing, select **Back** or **1. This NAS** to correct the saved name,
    address or port. **Continue** saves the changes and issues a fresh token.
-3. On the coordinator, map two existing writable directories. Initial sync merges
+3. On the coordinator, browse into the volume on each NAS and select an existing
+   share or subfolder, or enter its absolute path, such as `/volume1/photo/Albums`.
+   The `TwinSync` system internal user needs Read/Write on both destinations;
+   your DSM administrator permissions do not transfer to the package. Initial sync merges
    missing files in both directions. Same-path differences require review.
    New changes are detected by filesystem watches; the default reconciliation
    interval is 24 hours. **Verify all files** bypasses the local hash cache.

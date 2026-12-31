@@ -66,7 +66,12 @@ async function open(t, overrides = {}, width = 1200) {
     }
     if (req.headers().authorization !== 'Bearer session') errors.push('Missing authorization')
     if (pathname === '/api/state') return json(state)
-    if (pathname === '/api/browse') return json({paths:['/volume1/Photos']})
+    if (pathname === '/api/browse') {
+      const path = searchParams.get('path')
+      if (!path) return json({paths:['/volume1'],selectable:false})
+      if (path === '/volume1') return json({paths:['/volume1/Photos'],selectable:false})
+      return json({paths:[],selectable:true})
+    }
     if (pathname === '/api/list') {
       const total = searchParams.get('queue') === 'conflicts' ? 1001 : 1
       const offset = Number(searchParams.get('offset'))
@@ -111,6 +116,9 @@ test('setup, pairing and mapping via the shared-folder browser', async t => {
   await page.locator('#pair').getByRole('button',{name:'Pair devices'}).click()
   await action('add')
   await action('browse')
+  await action('open')
+  await page.locator('[data-path="/volume1/Photos"]').waitFor()
+  assert.equal(await page.locator('[data-action=use]').count(),0)
   await action('open')
   await action('use')
   await page.fill('[name=remote]','/volume1/Pictures')

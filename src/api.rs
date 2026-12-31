@@ -311,55 +311,90 @@ fn volumes() -> Result<Vec<PathBuf>> {
         })
         .collect())
 }
-fn allowed(a: &App, path: &Path) -> Result<()> {
+fn folder_error(path: &Path, error: std::io::Error) -> anyhow::Error {
+    let path = path.display();
+    match error.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!(
+            "Folder not found: {path}. Check the volume, spelling and capitalization, or use Browse."
+        ),
+        std::io::ErrorKind::PermissionDenied => anyhow::anyhow!(
+            "Access denied to {path}. Grant the TwinSync system internal user Read/Write on the shared folder and check subfolder permissions."
+        ),
+        _ => anyhow::anyhow!("Cannot access {path}: {error}"),
+    }
+}
+
+fn allowed(a: &App, path: &Path, volumes: &[PathBuf]) -> Result<()> {
     ensure!(
-        path.is_absolute()
-            && path.is_dir()
-            && path.canonicalize()? == path
-            && !path.starts_with(&a.data)
-            && !a.data.starts_with(path),
-        "Choose a real directory outside package data"
+        path.is_absolute(),
+        "Enter an absolute NAS path such as /volume1/photo"
+    );
+    let volume = volumes
+        .iter()
+        .find(|v| path.starts_with(v))
+        .context("Path must be on an existing NAS volume, such as /volume1/photo")?;
+    ensure!(
+        !path.starts_with(&a.data) && (path == volume || !a.data.starts_with(path)),
+        "Cannot select TwinSync package data or a folder containing it"
     );
     ensure!(
-        volumes()?.iter().any(|p| path.starts_with(p))
-            && !path.components().any(|s| {
-                let n = s.as_os_str().to_string_lossy();
-                n.starts_with('@') || n.starts_with('#') || n.starts_with(".twinsync")
-            }),
-        "Not a shared folder"
+        !path.components().any(|s| {
+            let n = s.as_os_str().to_string_lossy();
+            n == ".." || n.starts_with('@') || n.starts_with('#') || n.starts_with(".twinsync")
+        }),
+        "Parent references and reserved system folders are not allowed"
+    );
+    let real = path.canonicalize().map_err(|e| folder_error(path, e))?;
+    ensure!(
+        real == path,
+        "Choose the actual folder, not a symbolic link: {}",
+        path.display()
+    );
+    ensure!(
+        path.metadata().map_err(|e| folder_error(path, e))?.is_dir(),
+        "Not a directory: {}",
+        path.display()
     );
     Ok(())
 }
 fn validate(a: &App, s: &str) -> Result<Value> {
     let p = Path::new(s);
-    allowed(a, p)?;
+    let volumes = volumes()?;
+    allowed(a, p, &volumes)?;
     ensure!(
-        !volumes()?.contains(&p.to_path_buf()),
+        !volumes.iter().any(|v| v == p),
         "Select a share or subdirectory"
     );
-    std::fs::read_dir(p)?;
+    std::fs::read_dir(p).map_err(|e| folder_error(p, e))?;
     let probe = p.join(format!(".twinsync-probe-{}", uid()));
-    std::fs::create_dir(&probe)?;
-    std::fs::remove_dir(probe)?;
+    std::fs::create_dir(&probe).map_err(|e| folder_error(p, e))?;
+    std::fs::remove_dir(probe).map_err(|e| folder_error(p, e))?;
     Ok(json!({}))
 }
 pub fn browse(a: &App, path: &str) -> Result<Value> {
     let mut paths = vec![];
+    let volumes = volumes()?;
+    let mut selectable = false;
     if path.is_empty() || path == "/" {
-        paths = volumes()?
+        paths = volumes
     } else {
         let p = Path::new(path);
-        allowed(a, p)?;
-        for entry in std::fs::read_dir(p)? {
-            let child = entry?.path();
-            if allowed(a, &child).is_ok() {
+        allowed(a, p, &volumes)?;
+        selectable = !volumes.iter().any(|v| v == p);
+        for entry in std::fs::read_dir(p).map_err(|e| folder_error(p, e))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let child = entry.path();
+            if allowed(a, &child, &volumes).is_ok() {
                 paths.push(child)
             }
         }
     }
     paths.sort();
     ensure!(paths.len() <= 1000, "Too many folders; enter path directly");
-    Ok(json!({"paths":paths}))
+    Ok(json!({"paths":paths,"selectable":selectable}))
 }
 async fn dirs(State(a): State<App>, h: HeaderMap, Query(v): Query<Value>) -> Response {
     response(
@@ -412,8 +447,10 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
             if op == "root" {
                 let local = text(&v, "local")?;
                 let remote = text(&v, "remote")?;
-                validate(&a, local)?;
-                rpc(&a, json!({"op":"validate","path":remote})).await?;
+                validate(&a, local).with_context(|| format!("Local NAS ({})", c.name))?;
+                rpc(&a, json!({"op":"validate","path":remote}))
+                    .await
+                    .with_context(|| format!("Remote NAS ({})", c.peer.as_ref().unwrap().name))?;
                 let hours = v["hours"].as_u64().context("Missing interval")?;
                 ensure!((1..=87600).contains(&hours), "Invalid interval");
                 let mut paths = [PathBuf::from(local), PathBuf::from(remote)];
@@ -625,7 +662,7 @@ fn media(a: &App, c: &Config, v: &Value) -> Result<Value> {
         "webm" => "video/webm",
         _ => anyhow::bail!("Unsupported preview"),
     };
-    allowed(a, root)?;
+    allowed(a, root, &volumes()?)?;
     let limit = if mime.starts_with("video/") {
         2 * 1024 * 1024
     } else {

@@ -23,8 +23,9 @@ def wait(predicate, timeout=35):
 
 class Node:
     def __init__(self, base, name):
-        self.data = base / name
-        self.data.mkdir()
+        # DSM stores package data and user shares on the same volume.
+        self.data = base / "volume" / ("@" + name)
+        self.data.mkdir(parents=True)
         self.share = base / "volume" / name
         self.share.mkdir(parents=True)
         with socket.socket() as sock:
@@ -48,7 +49,7 @@ test "$REMOTE_ADDR" = "127.0.0.1" || exit 12
             os.environ, TWINSYNC_DATA=str(self.data), TWINSYNC_PORT=str(self.port),
             TWINSYNC_UI_SOCKET=str(self.data / "ui.sock"),
             TWINSYNC_AUTH_HELPER=str(self.data / "test-admin"),
-            TWINSYNC_VOLUME=str(self.share.parent)))
+            TWINSYNC_VOLUME=str(self.data.parent)))
         self.token = ""
         ticket = secrets.token_hex(32)
         (self.data / ("login-" + ticket)).write_text("test-admin\n")
@@ -133,8 +134,37 @@ def proxy_browser(node):
 def exercise(a, b):
     a.action("pair", address=b.address.replace("https://", "http://"), token=b.invite, coordinator=True)
     wait(lambda: a.api("state")["online"] and b.api("state")["online"])
-    assert str(a.share) in a.api("browse?side=local&path=" + str(a.share.parent))["paths"]
-    assert str(b.share) in a.api("browse?side=remote&path=" + str(b.share.parent))["paths"]
+    for side,node in (("local",a),("remote",b)):
+        listing = a.api(f"browse?side={side}&path={node.share.parent}")
+        assert not listing["selectable"] and str(node.share) in listing["paths"]
+        assert str(node.data) not in listing["paths"]
+        assert a.api(f"browse?side={side}&path={node.share}")["selectable"]
+
+    def reject(local, remote, reason):
+        try:
+            a.action("root",local=str(local),remote=str(remote),hours=24)
+        except AssertionError as e:
+            assert reason in str(e), e
+        else:
+            raise AssertionError("Unsafe folder accepted")
+    reject(a.share.parent,b.share,"Select a share")
+    reject(a.data,b.share,"package data")
+    reject(a.share,b.share / "missing","Remote NAS")
+    reject(a.share / "missing",b.share,"not found")
+    link = a.share / "link"
+    link.symlink_to(b.share)
+    reject(link,b.share,"symbolic link")
+    link.unlink()
+    if os.geteuid()!=0:
+        a.share.chmod(0o500)
+        try:
+            reject(a.share,b.share,"Read/Write")
+        finally:
+            a.share.chmod(0o700)
+    a.share = a.share / "Album - Numérisations"
+    b.share = b.share / "Photo Library"
+    a.share.mkdir()
+    b.share.mkdir()
     for n, body in [(a, "alpha"), (b, "beta")]:
         (n.share / "conflict.txt").write_text(body)
     (a.share / "album").mkdir()

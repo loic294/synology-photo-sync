@@ -50,19 +50,31 @@ export function mapping(state, root, save) {
     ${field('local',state.name)}${field('remote',state.peer)}
     <section class="browser" hidden></section>
     ${input('hours','Scan interval (hours)',root?.hours ?? 24,'type="number" min="1" max="87600" step="1"')}`,
-    root ? 'Save mapping' : 'Add folder', values =>
-      save({...values, id: root?.id, hours: Number(values.hours)}))
+    root ? 'Save mapping' : 'Add folder', values => {
+      closeBrowser()
+      return save({...values, id: root?.id, hours: Number(values.hours)})
+    })
   const browser = form.querySelector('.browser')
   let generation = 0
+  function closeBrowser() {
+    generation++
+    browser.hidden = true
+  }
+  form.oninput = () => {
+    closeBrowser()
+    form.querySelector('[role=alert]').textContent = ''
+  }
   async function browse(side, path) {
     const current = ++generation
+    form.querySelector('[role=alert]').textContent = ''
     browser.hidden = false
     browser.textContent = 'Loading folders…'
     try {
-      const {paths} = await request('browse', {query: {side, path}})
+      const {paths, selectable = Boolean(path)} = await request('browse', {query: {side, path}})
       if (generation !== current) return
       browser.innerHTML = `<strong>${esc(side === 'local' ? state.name : state.peer)}: ${esc(path || 'Shared folders')}</strong>
-        ${path ? btn('use','Use this folder','Check') + btn('up','All folders','ArrowLeft') : ''}
+        ${selectable ? btn('use','Use this folder','Check') : ''}
+        ${path ? btn('up','All folders','ArrowLeft') : ''}
         ${paths.map(p => btn('open',p,'Folder','','data-path="'+esc(p)+'"')).join('') ||
           `<p>${path ? 'No subfolders.' : 'No accessible folders. Check shared folder permissions.'}</p>`}`
       browser.onclick = e => {
@@ -70,11 +82,11 @@ export function mapping(state, root, save) {
         if (!b) return
         if (b.dataset.action === 'use') {
           form.elements[side].value = path
-          browser.hidden = true
+          closeBrowser()
         } else browse(side, b.dataset.path || '')
       }
     } catch (e) {
-      if (generation === current) browser.textContent = e.message
+      if (generation === current) browser.textContent = `${side === 'local' ? state.name : state.peer}: ${e.message}`
     }
   }
   for (const b of form.querySelectorAll('[data-side]')) b.onclick = () => browse(b.dataset.side, '')
