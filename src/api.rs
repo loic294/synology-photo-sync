@@ -415,6 +415,11 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
         async {
             session(&a, bearer(&h))?;
             let op = text(&v, "action")?;
+            if op == "ignore" {
+                let rules = serde_json::from_value(v["ignore"].clone())?;
+                tokio::task::spawn_blocking(move || a.queue_ignore(rules)).await??;
+                return Ok(json!({"ignorePending":true}));
+            }
             if op == "resolve" {
                 let _guard = a.gate.read().await;
                 let c = a.config()?;
@@ -478,18 +483,6 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
                 }
                 c.roots.push(Root { id, paths, hours });
                 a.save(&c)?;
-            } else if op == "ignore" {
-                c.ignore = serde_json::from_value(v["ignore"].clone())?;
-                ensure!(c.ignore.len() <= 1000, "Too many patterns");
-                for pattern in &c.ignore {
-                    ensure!(!pattern.trim_end_matches('/').is_empty(), "Empty glob");
-                    globset::Glob::new(pattern)?;
-                }
-                let mut db = a.db()?;
-                let tx = db.transaction()?;
-                tx.execute_batch("DELETE FROM jobs WHERE kind!='conflicts';DELETE FROM marks;")?;
-                tx.commit()?;
-                a.save(&c)?;
             } else {
                 let r = c.root(text(&v, "root")?)?;
                 let db = a.db()?;
@@ -525,6 +518,11 @@ async fn action(State(a): State<App>, h: HeaderMap, Json(v): Json<Value>) -> Res
 fn snapshot(a: &App, side: usize) -> Result<Value> {
     let c = a.config()?;
     let db = a.db()?;
+    let pending = get(&db, PENDING_IGNORE)?;
+    let ignore: Vec<String> = match &pending {
+        Some(raw) => serde_json::from_str(raw)?,
+        None => c.ignore.clone(),
+    };
     let mut roots = vec![];
     for r in &c.roots {
         let (x, y): (i64, i64) = db
@@ -561,7 +559,7 @@ fn snapshot(a: &App, side: usize) -> Result<Value> {
         network::address(address)?.1
     };
     Ok(
-        json!({"name":if side==c.side{&c.name}else{peer},"peer":if side==c.side{peer}else{&c.name},"address":address,"online":a.connected(),"paired":c.peer.is_some(),"coordinator":side==c.leader,"port":port,"ignore":c.ignore,"roots":roots}),
+        json!({"name":if side==c.side{&c.name}else{peer},"peer":if side==c.side{peer}else{&c.name},"address":address,"online":a.connected(),"paired":c.peer.is_some(),"coordinator":side==c.leader,"port":port,"ignore":ignore,"ignorePending":pending.is_some(),"roots":roots}),
     )
 }
 #[derive(Serialize, Deserialize, Clone, Default)]

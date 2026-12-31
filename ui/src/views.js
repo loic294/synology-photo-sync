@@ -126,9 +126,10 @@ function settings(state) {
       ${state.coordinator ? `<p>Transfer control of folders, queues and rules to ${esc(state.peer)}. Both NAS must be online.</p>
         ${btn('handover','Transfer control','ArrowLeftRight','',disabled(!state.online))}` :
         '<p>Manage folders, queues and rules from the coordinator. You can resolve conflicts here.</p>'}</section>
-    <section class="setting"><h2>Ignore patterns</h2><p>Enter one glob per line. Excluded files are not treated as deletions.</p>
+    <section class="setting"><h2>Ignore patterns</h2><p>Enter one case-insensitive glob per line. Excluded files are not treated as deletions.</p>
+      ${state.ignorePending ? '<p role="status">Patterns saved. Waiting for active work to finish before applying them.</p>' : ''}
       <form id="ignore"><textarea class="textarea" aria-label="Ignore patterns" rows="6" name="ignore" placeholder="*.tmp" ${disabled(!state.coordinator)}>${esc(state.ignore.join('\n'))}</textarea>
-      ${state.coordinator ? '<button class="btn primary">Save patterns</button>' : ''}</form></section>`
+      ${state.coordinator ? `<button class="btn primary" ${disabled(state.ignorePending)}>Save patterns</button>` : ''}</form></section>`
 }
 
 function list(state, view) {

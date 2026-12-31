@@ -120,6 +120,10 @@ async fn transfer(app: &App, mut c: Config) -> Result<Value> {
 pub async fn initiate(app: &App) -> Result<Value> {
     let c = app.config()?;
     ensure!(
+        get(&app.db()?, PENDING_IGNORE)?.is_none(),
+        "Wait for saved ignore patterns to apply before transferring control"
+    );
+    ensure!(
         c.active() && c.side < 2 && app.connected(),
         "Online coordinator required"
     );

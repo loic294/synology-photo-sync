@@ -45,7 +45,9 @@ Do not lower DSM's trust settings.
    missing files in both directions. Same-path differences require review.
    New changes are detected by filesystem watches; the default reconciliation
    interval is 24 hours. **Verify all files** bypasses the local hash cache.
-4. Set global ignore globs on the coordinator. `*.tmp` matches basenames at any
+4. Set case-insensitive ignore globs on the coordinator. Saves persist immediately;
+   active work finishes before the new rules apply and both NAS rescan.
+   `*.tmp` matches basenames at any
    depth and `exports/**` matches descendants of `exports`. Reserved DSM folders,
    `.twinsync`, symlinks and special files are excluded. Changing mapping paths
    establishes a new baseline, not a request to delete the previous trees.

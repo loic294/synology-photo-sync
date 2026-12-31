@@ -2,6 +2,7 @@ use super::*;
 use tokio::sync::{broadcast, Notify};
 
 pub const QUEUES: [&str; 5] = ["folders", "files", "check", "sync", "conflicts"];
+pub const PENDING_IGNORE: &str = "pending_ignore";
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Peer {
     pub name: String,
@@ -112,7 +113,7 @@ impl App {
             std::fs::write(data.join("diagnostics.token"), &key)?;
             put(&db, "diagnostics", &key)?;
         }
-        Ok(Self(Arc::new(Inner {
+        let app = Self(Arc::new(Inner {
             data,
             events: broadcast::channel(512).0,
             work: Notify::new(),
@@ -121,17 +122,77 @@ impl App {
             gate: Default::default(),
             sessions: Default::default(),
             client: Default::default(),
-        })))
+        }));
+        // Recover a durably accepted save before any job can use the old filters.
+        app.apply_pending_ignore()?;
+        Ok(app)
     }
     pub fn config(&self) -> Result<Config> {
         Ok(self.config.lock().unwrap().clone())
     }
     pub fn save(&self, c: &Config) -> Result<()> {
         put(&self.db()?, "config", &serde_json::to_string(c)?)?;
+        self.publish_config(c);
+        Ok(())
+    }
+    fn publish_config(&self, c: &Config) {
         *self.config.lock().unwrap() = c.clone();
         self.online
             .store(false, std::sync::atomic::Ordering::Release);
         self.signal("config");
+    }
+
+    pub fn queue_ignore(&self, rules: Vec<String>) -> Result<()> {
+        let _guard = self
+            .gate
+            .try_read()
+            .context("Settings are being applied. Retry when the current change finishes.")?;
+        ensure!(self.config()?.active(), "Coordinator only");
+        ensure!(rules.len() <= 1000, "Too many patterns");
+        index::patterns(&rules)?;
+        let db = self.db()?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        put(&db, PENDING_IGNORE, &serde_json::to_string(&rules)?)
+            .context("Could not save patterns. Retry after the database is available")?;
+        let app = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let worker = app.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    // The exclusive gate drains existing jobs without holding the HTTP request.
+                    let _guard = worker.gate.blocking_write();
+                    worker.apply_pending_ignore()
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) => warn!("Applying saved ignore patterns failed, retrying: {e:#}"),
+                    Err(e) => warn!("Ignore pattern worker failed, retrying: {e}"),
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        self.progress("settings");
+        Ok(())
+    }
+
+    fn apply_pending_ignore(&self) -> Result<()> {
+        let mut db = self.db()?;
+        let Some(pending) = get(&db, PENDING_IGNORE)? else {
+            return Ok(());
+        };
+        let mut config = self.config()?;
+        ensure!(
+            config.active(),
+            "Pending ignore update requires the coordinator"
+        );
+        config.ignore = serde_json::from_str(&pending)?;
+        let tx = db.transaction()?;
+        tx.execute_batch("DELETE FROM jobs WHERE kind!='conflicts'; DELETE FROM marks;")?;
+        put(&tx, "config", &serde_json::to_string(&config)?)?;
+        tx.execute("DELETE FROM settings WHERE key=?", [PENDING_IGNORE])?;
+        tx.commit()?;
+        self.publish_config(&config);
         Ok(())
     }
     pub fn signal(&self, topic: &str) {

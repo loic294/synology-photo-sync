@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import ssl
 import subprocess
@@ -67,11 +68,11 @@ test "$REMOTE_ADDR" = "127.0.0.1" || exit 12
         self.proc.terminate()
         self.proc.wait(timeout=10)
 
-    def api(self, path, data=None):
+    def api(self, path, data=None, timeout=15):
         req = Request(self.address + "/api/" + path, None if data is None else json.dumps(data).encode(),
                       {"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
         try:
-            with urlopen(req, context=ssl._create_unverified_context(), timeout=15) as response:
+            with urlopen(req, context=ssl._create_unverified_context(), timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as e:
             raise AssertionError((path, e.read())) from e
@@ -208,12 +209,27 @@ def exercise(a, b):
     a.action("resolve", choice="both", ids=[conflict["id"]])
     wait(lambda: (a.share / "album/new.txt").exists())
     assert (a.share / "album/new.txt").read_text() == "surviving edit"
-    a.action("ignore", ignore=["*.tmp"])
-    wait(lambda: b.api("state")["online"] and b.api("state")["ignore"] == ["*.tmp"])
-    (a.share / "hidden.tmp").write_text("ignored")
+    rules = ["@eaDir", "#recycle", "#snapshot", ".DS_Store", "Thumbs.db", "desktop.ini",
+             "$RECYCLE.BIN", "System Volume Information", "*.myliobak", "*.tmp", "._*", ".MYLock_*"]
+    # Hold a scan open on the disposable peer while the coordinator saves.
+    wait(lambda: not any(q["total"] > q["done"] for q in a.api("state")["roots"][0]["queues"]))
+    b.proc.send_signal(signal.SIGSTOP)
+    try:
+        a.action("verify", root=root)
+        wait(lambda: any(q["active"] for q in a.api("state")["roots"][0]["queues"]), 5)
+        started = time.monotonic()
+        a.api("action", {"action":"ignore", "ignore":rules}, timeout=2)
+        assert time.monotonic() - started < 2
+        pending = a.api("state")
+        assert pending["ignorePending"] and pending["ignore"] == rules
+    finally:
+        b.proc.send_signal(signal.SIGCONT)
+    wait(lambda: not a.api("state")["ignorePending"] and a.api("state")["online"])
+    wait(lambda: b.api("state")["online"] and b.api("state")["ignore"] == rules)
+    (a.share / "hidden.TMP").write_text("ignored")
     (a.share / "included").write_text("included")
     wait(lambda: (b.share / "included").exists())
-    assert not (b.share / "hidden.tmp").exists()
+    assert not (b.share / "hidden.TMP").exists()
     a.action("verify", root=root)
     wait(lambda: not any(q["active"] for q in a.api("state")["roots"][0]["queues"]))
     a.action("handover")

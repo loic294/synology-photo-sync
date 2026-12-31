@@ -42,6 +42,38 @@ fn comparison_uses_common_version_not_modification_time() {
 }
 
 #[test]
+fn pending_ignore_survives_restart_without_discarding_conflicts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = App::open(dir.path().to_owned())?;
+    let mut c = app.config()?;
+    c.peer = Some(Peer {
+        name: "Other".into(),
+        address: "https://other.test:8743".into(),
+        cert: String::new(),
+        key: String::new(),
+    });
+    app.save(&c)?;
+    assert!(app.queue_ignore(vec!["[".into()]).is_err());
+    let db = app.db()?;
+    assert!(get(&db, PENDING_IGNORE)?.is_none());
+    enqueue(&db, "r", "conflicts", "manual", &Value::Null)?;
+    enqueue(&db, "r", "sync", "ignored.TMP", &Value::Null)?;
+    put(&db, PENDING_IGNORE, r#"["*.tmp"]"#)?;
+    drop(db);
+    drop(app);
+    let recovered = App::open(dir.path().to_owned())?;
+    assert_eq!(recovered.config()?.ignore, ["*.tmp"]);
+    let db = recovered.db()?;
+    assert!(get(&db, PENDING_IGNORE)?.is_none());
+    assert_eq!(
+        db.query_row("SELECT group_concat(kind) FROM jobs", [], |r| r
+            .get::<_, String>(0))?,
+        "conflicts"
+    );
+    Ok(())
+}
+
+#[test]
 fn restart_recovers_in_flight_work_and_preserves_path_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let app = App::open(dir.path().to_owned())?;

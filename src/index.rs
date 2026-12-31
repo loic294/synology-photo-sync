@@ -34,12 +34,17 @@ pub fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn patterns(rules: &[String]) -> Result<GlobSet> {
+pub(crate) fn patterns(rules: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for rule in rules {
         let rule = rule.trim_end_matches('/');
         ensure!(!rule.is_empty(), "empty ignore rule");
-        builder.add(GlobBuilder::new(rule).literal_separator(true).build()?);
+        builder.add(
+            GlobBuilder::new(rule)
+                .literal_separator(true)
+                .case_insensitive(true)
+                .build()?,
+        );
     }
     Ok(builder.build()?)
 }

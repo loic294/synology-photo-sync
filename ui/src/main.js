@@ -144,7 +144,11 @@ class PhotoSync extends HTMLElement {
   }
 
   async change(action, values) {
-    await act(action,values)
+    const result = await act(action,values)
+    if (result?.ignorePending) {
+      notify('Patterns saved. They will apply after active work finishes.')
+      return
+    }
     notify('Changes submitted.')
     if (action === 'root') return this.go({})
     await this.load()
