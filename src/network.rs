@@ -43,6 +43,18 @@ pub async fn tls(app: &App) -> Result<axum_server::tls_rustls::RustlsConfig> {
 pub fn certificate(app: &App) -> Result<String> {
     Ok(B64.encode(std::fs::read(app.data.join("identity.der"))?))
 }
+fn setup_address(input: &str) -> Result<String> {
+    let input = input.trim();
+    let secure = match input.split_once("://") {
+        Some((scheme, authority)) if scheme.eq_ignore_ascii_case("http") => {
+            format!("https://{authority}")
+        }
+        _ => input.to_owned(),
+    };
+    address(&secure)?;
+    Ok(secure)
+}
+
 pub fn address(s: &str) -> Result<(String, u16)> {
     let url = reqwest::Url::parse(s)?;
     ensure!(
@@ -152,7 +164,7 @@ pub fn setup(app: &App, c: &mut Config, v: &Value) -> Result<Value> {
     ensure!(c.peer.is_none(), "Already paired");
     c.name = text(v, "name")?.trim().to_string();
     ensure!(!c.name.is_empty() && c.name.len() <= 100, "Invalid name");
-    c.address = text(v, "address")?.into();
+    c.address = setup_address(text(v, "address")?)?;
     c.port = address(&c.address)?.1;
     ensure!(
         c.port >= 1024 && v["port"].as_u64() == Some(c.port as u64),
@@ -176,7 +188,7 @@ pub async fn pair(app: &App, c: &mut Config, v: &Value) -> Result<Value> {
     ensure!(cert != certificate(app)?, "Cannot pair with self");
     let mut p = Peer {
         name: String::new(),
-        address: text(v, "address")?.into(),
+        address: setup_address(text(v, "address")?)?,
         cert: cert.into(),
         key: secret.into(),
     };

@@ -39,7 +39,9 @@ test "$REMOTE_ADDR" = "127.0.0.1" || exit 12
 """)
         helper.chmod(0o700)
         self.start()
-        self.invite = self.action("setup", name=name, address=self.address, port=self.port)["token"]
+        address = self.address.replace("https://", "http://") if name == "alpha" else self.address
+        self.invite = self.action("setup", name=name, address=address, port=self.port)["token"]
+        assert self.api("state")["address"] == self.address
 
     def start(self):
         self.proc = subprocess.Popen([os.getenv("TWINSYNC_TEST_BIN","target/debug/twinsync")], env=dict(
@@ -129,7 +131,7 @@ def proxy_browser(node):
 
 
 def exercise(a, b):
-    a.action("pair", address=b.address, token=b.invite, coordinator=True)
+    a.action("pair", address=b.address.replace("https://", "http://"), token=b.invite, coordinator=True)
     wait(lambda: a.api("state")["online"] and b.api("state")["online"])
     assert str(a.share) in a.api("browse?side=local&path=" + str(a.share.parent))["paths"]
     assert str(b.share) in a.api("browse?side=remote&path=" + str(b.share.parent))["paths"]

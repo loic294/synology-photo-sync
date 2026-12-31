@@ -30,6 +30,8 @@ Do not lower DSM's trust settings.
    [DSM origin behind a reverse proxy](packaging/README.md#reverse-proxies-build-010-3-and-later).
    Use HTTPS to protect browser traffic. Give each NAS a distinct
    name and its own reachable HTTPS origin, including the port (default 8743).
+   Both setup fields accept `http://` prefixes and change them to `https://`
+   before connecting. Use the TwinSync port, not the DSM web interface port.
    If changing the port, restart before pairing. Allow both directions.
 2. Copy the second NAS's one-use invitation to the first over a trusted channel.
    Invitations expire after ten minutes. Enter the second address on the first

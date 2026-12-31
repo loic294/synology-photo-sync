@@ -80,16 +80,21 @@ export function mapping(state, root, save) {
   for (const b of form.querySelectorAll('[data-side]')) b.onclick = () => browse(b.dataset.side, '')
 }
 
+function nasAddress(label, value = '') {
+  return input('address',label,value,'type="url" pattern="[Hh][Tt][Tt][Pp][Ss]?://.+" placeholder="https://nas.example.com:8743"') +
+    '<p>Enter a hostname or IP address with the TwinSync port. HTTP addresses are upgraded to HTTPS.</p>'
+}
+
 export function wizard(app, state, onPair, ticket = '', address = state.address || '', setup = !state.name) {
   app.innerHTML = `<div class="setup"><div class="brand">${icon('CloudSync',31)} TwinSync</div>
     <section class="wizard"><div class="steps">
       <strong ${setup ? 'aria-current="step"' : ''}>1. This NAS</strong>
       ${icon('ChevronRight')}<strong ${setup ? '' : 'aria-current="step"'}>2. Pair devices</strong></div>
       ${setup ? `
-        <h1>Set up this NAS</h1><p>Start here on both devices. Use the HTTPS address the other NAS will connect to.</p>
+        <h1>Set up this NAS</h1><p>Start here on both devices. Use the address the other NAS can reach.</p>
         <form id="setup">
           ${input('name','Device name',state.name,'placeholder="Studio NAS" maxlength="100"')}
-          ${input('address','This NAS’s HTTPS address',address,'type="url" pattern="https://.+" placeholder="https://studio.example.com:8743"')}
+          ${nasAddress('This NAS’s address',address)}
           ${input('port','Listening port',state.port || location.port || 8743,'type="number" min="1024" max="65535"')}
           <p>Include this port in the address. Restart the package after changing the listening port.</p>
           <p role="alert"></p>${submit('Continue')}</form>` : `
@@ -100,7 +105,7 @@ export function wizard(app, state, onPair, ticket = '', address = state.address 
           ${btn('regenerate', ticket ? 'Generate a new token' : 'Get a pairing token','RefreshCw')}
           ${btn('retry','Check pairing status')}</div>
         <form id="pair">
-          ${input('address','Other NAS’s HTTPS address','','type="url" pattern="https://.+" placeholder="https://archive.example.com:8743"')}
+          ${nasAddress('Other NAS’s address')}
           ${input('token','Other NAS’s token','','autocomplete="off" type="password"')}
           <label>Coordinator<select class="select" name="coordinator">
             <option value="true">This NAS (${esc(state.name)})</option><option value="false">Other NAS</option></select></label>
@@ -110,12 +115,18 @@ export function wizard(app, state, onPair, ticket = '', address = state.address 
   const form = app.querySelector('form')
   const regenerate = app.querySelector('[data-action=regenerate]')
   if (regenerate) regenerate.onclick = () => wizard(app, state, onPair, '', address, true)
-  if (setup) form.elements.address.onchange = () => {
-    if (form.elements.address.validity.valid) form.elements.port.value = new URL(form.elements.address.value).port || 443
+  const field = form.elements.address
+  function normalizeAddress() {
+    field.value = field.value.trim().replace(/^http:\/\//i,'https://')
+  }
+  field.onchange = () => {
+    normalizeAddress()
+    if (setup && field.validity.valid) form.elements.port.value = new URL(field.value).port || 443
   }
   form.onsubmit = e => {
     e.preventDefault()
     busy(form, async () => {
+      normalizeAddress()
       const data = Object.fromEntries(new FormData(form))
       if (setup) {
         const {token} = await act('setup', {...data, port: Number(data.port)})

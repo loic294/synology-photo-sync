@@ -101,12 +101,13 @@ test('setup, pairing and mapping via the shared-folder browser', async t => {
   const {page,action,actions,fits,confirm} = await open(t,{paired:false,name:'',peer:''},390)
   await fits()
   await page.fill('[name=name]','Studio')
-  await page.fill('[name=address]','https://studio.test:8743')
+  await page.fill('[name=address]','http://studio.test:8743')
   await page.click('#setup button')
   await page.waitForSelector('#pair')
   assert.equal(await page.inputValue('.ticket input'),'pairing')
-  await page.fill('[name=address]','https://archive.test:8743')
+  await page.fill('[name=address]','http://100.64.0.2:8743')
   await page.fill('[name=token]','other')
+  assert.equal(await page.inputValue('#pair [name=address]'),'https://100.64.0.2:8743')
   await page.click('#pair button')
   await action('add')
   await action('browse')
@@ -118,7 +119,7 @@ test('setup, pairing and mapping via the shared-folder browser', async t => {
   await page.waitForSelector('dialog',{state:'hidden'})
   assert.deepEqual(actions,[
     {action:'setup',name:'Studio',address:'https://studio.test:8743',port:8743},
-    {action:'pair',address:'https://archive.test:8743',token:'other',coordinator:true},
+    {action:'pair',address:'https://100.64.0.2:8743',token:'other',coordinator:true},
     {action:'root',local:'/volume1/Photos',remote:'/volume1/Pictures',hours:24},
   ])
 })
