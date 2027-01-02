@@ -206,9 +206,15 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
     let result = match op {
         "commit" => {
             let entry: Entry = serde_json::from_value(v["entry"].clone())?;
-            let hash = files::commit(root, job, &entry, old.as_ref())?;
+            let hash = files::commit(root, job, &entry, old.as_ref()).with_context(|| {
+                if old.is_some() {
+                    "Replace destination file"
+                } else {
+                    "Install new destination"
+                }
+            })?;
             ensure!(entry.hash == hash, "Destination hash mismatch");
-            index::remember(&db, id, root, &entry)?;
+            index::remember(&db, id, root, &entry).context("Record installed file metadata")?;
             json!(hash)
         }
         "delete" => {
@@ -225,7 +231,8 @@ pub fn local(app: &App, c: &Config, v: &Value) -> Result<Value> {
     db.execute(
         "INSERT OR REPLACE INTO receipts VALUES(?,?)",
         (job, result.to_string()),
-    )?;
+    )
+    .context("Save operation receipt")?;
     if old.is_some() && matches!(op, "commit" | "delete") {
         if let Err(e) = files::recycle(root, job) {
             warn!(job, "DSM bin unavailable, check private recovery: {e:#}")

@@ -173,7 +173,12 @@ current DSM thumbnails, otherwise it downsizes supported photos locally or
 extracts a video frame if FFmpeg is installed. Unsupported media shows an icon;
 preview requests never fall back to streaming the original file.
 
-Known limitations: an inaccessible folder or a
-filesystem without safe atomic rename support can require manual intervention.
+When the destination filesystem rejects atomic file exchange, TwinSync uses
+the recovery journal and separate no-overwrite renames. The destination name
+can briefly be absent between moves. An interrupted job resumes from the
+journal and refuses to overwrite a file recreated by another application.
+Do not remove staging files or purge recovery copies during an interrupted
+replacement. Inaccessible folders and filesystems without atomic no-overwrite
+rename support can still require manual intervention.
 Use **Queues** to inspect and restart failed work. Removing queued work does
 not undo completed writes or permanently exclude files from subsequent scans.

@@ -16,6 +16,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+thread_local! {
+    static REJECT_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 const STORE: &str = ".twinsync";
 const MAX_CHUNK: usize = 16 * 1024 * 1024;
 
@@ -130,7 +135,11 @@ impl Slot {
         Ok(())
     }
 
-    fn move_to(&self, to: &Slot, exchange: bool) -> Result<()> {
+    fn rename_to(&self, to: &Slot, exchange: bool) -> io::Result<()> {
+        #[cfg(test)]
+        if exchange && REJECT_SWAP.get() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         let (a, b) = (self.parent.as_raw_fd(), to.parent.as_raw_fd());
         let (src, dst) = (self.name.as_ptr(), to.name.as_ptr());
         // Do not emulate these operations with check-then-overwrite on older
@@ -153,10 +162,23 @@ impl Slot {
             };
             libc::renameatx_np(a, src, b, dst, flags)
         };
-        checked(rc)?;
-        to.parent.sync_all()?;
-        self.parent.sync_all()?;
+        checked(rc).map(|_| ())
+    }
+
+    fn sync_move(&self, to: &Slot) -> Result<()> {
+        to.parent
+            .sync_all()
+            .context("Flush destination directory after rename")?;
+        self.parent
+            .sync_all()
+            .context("Flush source directory after rename")?;
         Ok(())
+    }
+
+    fn move_to(&self, to: &Slot) -> Result<()> {
+        self.rename_to(to, false)
+            .context("Rename without overwriting")?;
+        self.sync_move(to)
     }
 }
 
@@ -322,7 +344,7 @@ pub fn recycle(root: &Path, id: &str) -> Result<()> {
         .context("Invalid saved path")?
         .to_string_lossy();
     let slot = Slot::at(dir, &format!("TwinSync-{id}-{name}"))?;
-    op.data.move_to(&slot, false)?;
+    op.data.move_to(&slot)?;
     op.journal.unlink(false)
 }
 
@@ -447,8 +469,9 @@ impl Operation {
                     incoming,
                 },
             )?;
-            file.sync_all()?;
-            tmp.move_to(&self.journal, false)
+            file.sync_all().context("Flush recovery record")?;
+            tmp.move_to(&self.journal)
+                .context("Publish recovery record")
         })();
         if result.is_err() {
             let _ = tmp.unlink(false);
@@ -465,6 +488,50 @@ impl Operation {
         };
         let inode = data.metadata()?.ino();
         Ok((!matches!(&journal.incoming, Some((n, _)) if *n == inode)).then_some(journal))
+    }
+
+    // On filesystems without exchange, .incoming holds the verified new file
+    // until .part holds the original. Every step uses no-replace, including rollback.
+    fn publish_reserved(
+        &self,
+        incoming: &Slot,
+        target: &Slot,
+        old: &Entry,
+        meta: &Metadata,
+    ) -> Result<()> {
+        let install = (|| -> Result<()> {
+            if let Some(saved) = self.data.existing()? {
+                verify(&saved, old).context("Verify interrupted replacement backup")?;
+                ensure!(
+                    target.existing()?.is_none(),
+                    "Destination recreated during replacement"
+                );
+            } else {
+                let current = target.open(0).context("Open original for replacement")?;
+                let snapshot = current.metadata()?;
+                verify(&current, old).context("Recheck original before backup")?;
+                target.revalidate(&snapshot)?;
+                target
+                    .move_to(&self.data)
+                    .context("Reserve original in Recovery")?;
+                ensure!(
+                    self.data.open(0)?.metadata()?.ino() == snapshot.ino(),
+                    "Unexpected displaced file"
+                );
+            }
+            incoming.revalidate(meta)?;
+            incoming.move_to(target)
+        })();
+        if let Err(error) = install {
+            if target.existing()?.is_none() && self.data.existing()?.is_some() {
+                verify(&self.data.open(0)?, old).context("Verify backup before rollback")?;
+                self.data.move_to(target).with_context(|| {
+                    format!("Cannot restore original after failed installation: {error:#}")
+                })?;
+            }
+            return Err(error.context("Publish replacement without overwriting"));
+        }
+        Ok(())
     }
 }
 
@@ -532,7 +599,7 @@ pub fn append_batch(
 }
 
 pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Result<String> {
-    let target = Slot::mapped(root, &entry.path)?;
+    let target = Slot::mapped(root, &entry.path).context("Open destination directory")?;
     ensure!(
         old.is_none_or(|e| e.path == entry.path && e.dir == entry.dir),
         "path or type collision"
@@ -547,8 +614,15 @@ pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Resu
         return Ok(String::new());
     }
     let op = Operation::new(root, id)?;
-    let journal = op.load()?;
-    let stage = match op.data.existing()? {
+    let journal = op.load().context("Read replacement journal")?;
+    let reserved = Slot::at(op.data.parent.try_clone()?, &format!("{id}.incoming"))?;
+    let pending = if journal.is_some() {
+        reserved.existing()?
+    } else {
+        None
+    };
+    let resuming = pending.is_some();
+    let stage = match pending.or(op.data.existing()?) {
         Some(file) => file,
         None if old.is_none() && target.existing()?.is_some() => {
             return verify(&target.open(0)?, entry)
@@ -562,6 +636,10 @@ pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Resu
     if let Some(j) = &journal {
         let (inode, next) = j.incoming.as_ref().context("not a transfer")?;
         ensure!(next == entry && old == Some(&j.old), "operation mismatch");
+        ensure!(
+            !resuming || *inode == meta.ino(),
+            "Reserved replacement changed"
+        );
         if *inode != meta.ino() {
             verify(&stage, &j.old)?;
             return verify(&target.open(0)?, entry);
@@ -569,24 +647,52 @@ pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Resu
     }
     ensure!(meta.nlink() == 1, "invalid stage");
     let started = Instant::now();
-    let hash = verify(&stage, entry)?;
+    let hash = verify(&stage, entry).context("Verify incoming file")?;
     let verify_time = started.elapsed();
     let flush = Instant::now();
-    stage.sync_all()?;
+    stage.sync_all().context("Flush verified incoming file")?;
     let flush_time = flush.elapsed();
     let mut old_verify = Duration::ZERO;
-    if let Some(old) = old {
-        let current = target.open(0)?;
+    if resuming {
+        op.publish_reserved(&reserved, &target, old.context("Missing original")?, &meta)?;
+    } else if let Some(old) = old {
+        let current = target.open(0).context("Open existing destination")?;
         let snapshot = current.metadata()?;
         let started = Instant::now();
-        verify(&current, old)?;
+        verify(&current, old).context("Verify existing destination")?;
         old_verify = started.elapsed();
         if journal.is_none() {
-            op.record(old, Some((meta.ino(), entry.clone())))?;
+            op.record(old, Some((meta.ino(), entry.clone())))
+                .context("Prepare recovery record")?;
         }
         op.data.revalidate(&meta)?;
         target.revalidate(&snapshot)?;
-        op.data.move_to(&target, true)?;
+        match op.data.rename_to(&target, true) {
+            Ok(()) => op.data.sync_move(&target)?,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+                ) =>
+            {
+                tracing::info!(
+                    job = id,
+                    "Atomic exchange unsupported ({e}); using journaled replacement"
+                );
+                op.data
+                    .move_to(&reserved)
+                    .context("Reserve incoming replacement")?;
+                let incoming = reserved.open(0)?;
+                let reserved_meta = incoming.metadata()?;
+                ensure!(
+                    reserved_meta.ino() == meta.ino() && reserved_meta.nlink() == 1,
+                    "Incoming file changed during reservation"
+                );
+                verify(&incoming, entry).context("Verify reserved replacement")?;
+                op.publish_reserved(&reserved, &target, old, &reserved_meta)?;
+            }
+            Err(e) => return Err(e).context("Exchange incoming and existing files"),
+        }
         ensure!(
             op.data.open(0)?.metadata()?.ino() == snapshot.ino(),
             "unexpected displaced file"
@@ -596,7 +702,7 @@ pub fn commit(root: &Path, id: &str, entry: &Entry, old: Option<&Entry>) -> Resu
         op.data.unlink(false)?;
     } else {
         op.data.revalidate(&meta)?;
-        op.data.move_to(&target, false)?;
+        op.data.move_to(&target)?;
     }
     tracing::info!(
         job = id,
@@ -628,7 +734,7 @@ pub fn delete(root: &Path, id: &str, old: &Entry) -> Result<()> {
         op.record(old, None)?;
     }
     target.revalidate(&snapshot)?;
-    target.move_to(&op.data, false)?;
+    target.move_to(&op.data)?;
     ensure!(
         op.data.open(0)?.metadata()?.ino() == file.metadata()?.ino(),
         "unexpected displaced file"
@@ -645,7 +751,7 @@ pub fn rename(root: &Path, old: &Entry, to: &str) -> Result<()> {
     let snapshot = file.metadata()?;
     checked_source(&file, old)?;
     src.revalidate(&snapshot)?;
-    src.move_to(&dst, false)
+    src.move_to(&dst)
 }
 
 pub fn trash(root: &Path) -> Result<Vec<Value>> {
@@ -665,7 +771,7 @@ pub fn restore(root: &Path, id: &str) -> Result<()> {
     let op = Operation::new(root, id)?;
     let old = op.saved()?.context("no saved version")?.old;
     checked_source(&op.data.open(0)?, &old)?;
-    op.data.move_to(&Slot::mapped(root, &old.path)?, false)?;
+    op.data.move_to(&Slot::mapped(root, &old.path)?)?;
     op.journal.unlink(false)
 }
 
@@ -757,6 +863,62 @@ mod tests {
             assert_eq!(commit(root, &op, &empty, Some(&old))?, empty.hash);
         }
         assert_eq!(trash(root)?[0]["size"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_when_filesystem_refuses_exchange() -> Result<()> {
+        let tmp = tempfile::tempdir_in(".")?;
+        let root = tmp.path();
+        let op = id();
+        let old = file("photo", &[1; 3417]);
+        let new = file("photo", &[2; 3488]);
+        fs::write(root.join("photo"), [1; 3417])?;
+        append(root, &op, 0, &[2; 3488])?;
+        REJECT_SWAP.set(true);
+        let result = commit(root, &op, &new, Some(&old));
+        REJECT_SWAP.set(false);
+        assert_eq!(result?, new.hash);
+        assert_eq!(commit(root, &op, &new, Some(&old))?, new.hash);
+        assert_eq!(fs::read(root.join("photo"))?, [2; 3488]);
+        assert!(restore(root, &op).is_err());
+        fs::remove_file(root.join("photo"))?;
+        restore(root, &op)?;
+        assert_eq!(fs::read(root.join("photo"))?, [1; 3417]);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_no_replace_never_overwrites_a_recreated_destination() -> Result<()> {
+        for recreated in [false, true] {
+            let tmp = tempfile::tempdir_in(".")?;
+            let root = tmp.path();
+            let op = id();
+            let old = file("a", b"before");
+            let new = file("a", b"after");
+            fs::write(root.join("a"), b"before")?;
+            append(root, &op, 0, b"after")?;
+            {
+                let transfer = Operation::new(root, &op)?;
+                let inode = transfer.data.open(0)?.metadata()?.ino();
+                transfer.record(&old, Some((inode, new.clone())))?;
+                let reserved = Slot::at(store(root)?, &format!("{op}.incoming"))?;
+                transfer.data.move_to(&reserved)?;
+                Slot::mapped(root, "a")?.move_to(&transfer.data)?;
+            }
+            assert_eq!(resume(root, &op, Some(0))?, new.size);
+            if recreated {
+                fs::write(root.join("a"), b"another edit")?;
+                assert!(commit(root, &op, &new, Some(&old)).is_err());
+                assert_eq!(fs::read(root.join("a"))?, b"another edit");
+            } else {
+                assert_eq!(commit(root, &op, &new, Some(&old))?, new.hash);
+                assert_eq!(fs::read(root.join("a"))?, b"after");
+            }
+            fs::remove_file(root.join("a"))?;
+            restore(root, &op)?;
+            assert_eq!(fs::read(root.join("a"))?, b"before");
+        }
         Ok(())
     }
 
